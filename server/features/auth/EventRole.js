@@ -21,6 +21,9 @@ const EventRoleSchema = new Schema(
     judgeType: { type: String, enum: ["internal", "guest"] },
     isChiefJudge: { type: Boolean, default: false },
     status: { type: String, enum: ["active", "removed"], default: "active" },
+    // Set when the event completed and this judge/mentor was turned into a
+    // participant; reopening the event restores the role from it.
+    downgradedFrom: { type: String, enum: ["judge", "mentor"] },
     assignedBy: { type: Schema.Types.ObjectId, ref: "User" },
     assignedAt: { type: Date, default: Date.now },
   },
