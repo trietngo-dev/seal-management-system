@@ -27,32 +27,7 @@ const { syncDriveAccessForRound, getDriveStatus } = require('./driveAccessServic
 const { authenticateToken, requireSystemAdmin, requireEventRole } = require('../auth/authMiddleware');
 const { addEmailJob, isQueueAvailable } = require('../notifications/notificationQueue');
 
-/**
- * Downgrades all active judge/mentor roles of an event to participant when the event completes.
- */
-async function downgradeEventRolesToParticipant(eventId) {
-  const targetRoles = await EventRole.find({
-    eventId,
-    role: { $in: ['judge', 'mentor'] },
-    status: 'active'
-  });
-
-  for (const roleRecord of targetRoles) {
-    const participantExists = await EventRole.findOne({
-      userId: roleRecord.userId,
-      eventId: roleRecord.eventId,
-      role: 'participant',
-      status: 'active'
-    });
-
-    if (participantExists) {
-      await EventRole.deleteOne({ _id: roleRecord._id });
-    } else {
-      roleRecord.role = 'participant';
-      await roleRecord.save();
-    }
-  }
-}
+const { downgradeEventRolesToParticipant, restoreDowngradedEventRoles } = require('./eventRoleLifecycle');
 
 /**
  * Assigns all active student assistants to a newly opened event.
@@ -1253,6 +1228,8 @@ router.delete('/:eventId/roles/:roleId', authenticateToken, async (req, res) => 
 
     // Mark status as removed
     roleToUpdate.status = 'removed';
+    // An explicit removal must not be undone when the event is reopened.
+    roleToUpdate.downgradedFrom = undefined;
     await roleToUpdate.save();
 
     // If the removed role is mentor, unset mentorId on all teams in this event for this user
@@ -1553,6 +1530,26 @@ router.put('/:id', authenticateToken, async (req, res) => {
       }
     }
 
+    // A manual switch into an active status must not contradict the schedule:
+    // the status cron (autoTransitionEvents) would otherwise move the event on
+    // within a minute — e.g. "ongoing" with a past contestEnd becomes "completed",
+    // and participants lose access to their team area.
+    if (status && status !== oldStatus && ['registration', 'prepare', 'ongoing'].includes(status)) {
+      const now = new Date();
+      const blockingMilestones = {
+        registration: [['registrationClose', 'đóng đăng ký'], ['contestStart', 'bắt đầu cuộc thi'], ['contestEnd', 'kết thúc cuộc thi']],
+        prepare: [['contestStart', 'bắt đầu cuộc thi'], ['contestEnd', 'kết thúc cuộc thi']],
+        ongoing: [['contestEnd', 'kết thúc cuộc thi']],
+      }[status];
+      const passed = blockingMilestones.find(([field]) => event[field] && event[field] <= now);
+      if (passed) {
+        const [field, label] = passed;
+        return res.status(400).json({
+          message: `Không thể chuyển sang "${status}" vì thời gian ${label} (${event[field].toLocaleString('vi-VN', { timeZone: 'Asia/Ho_Chi_Minh' })}) đã qua — hệ thống sẽ tự động chuyển trạng thái cuộc thi ngay sau đó. Hãy cập nhật lại thời gian trong "Cấu hình chung" trước khi đổi trạng thái.`
+        });
+      }
+    }
+
     if (githubOrgName && githubOrgName !== event.githubOrgName) {
       logDetails.push(`GitHub Org: "${event.githubOrgName || 'Chưa liên kết'}" -> "${githubOrgName}"`);
       event.githubOrgName = githubOrgName;
@@ -1622,6 +1619,18 @@ router.put('/:id', authenticateToken, async (req, res) => {
 
     if (status && status !== oldStatus) {
       event.status = status;
+      let restoredRoles = 0;
+      if (['registration', 'prepare', 'ongoing'].includes(status)) {
+        try {
+          const restored = await restoreDowngradedEventRoles(event._id);
+          restoredRoles = restored;
+          if (restored > 0) {
+            console.log(`[EVENT] Restored ${restored} judge/mentor roles for reopened event: ${event.name}`);
+          }
+        } catch (err) {
+          console.error(`[EVENT ERROR] Failed to restore judge/mentor roles for event ${event._id}:`, err.message);
+        }
+      }
       if (status === 'registration' || status === 'ongoing') {
         try {
           await assignStudentAssistantsToEvent(event._id, req.user._id);
@@ -1651,6 +1660,9 @@ router.put('/:id', authenticateToken, async (req, res) => {
         }
       } else {
         details = `Thay đổi trạng thái sự kiện "${event.name}" từ ${oldStatus} sang ${status}`;
+      }
+      if (restoredRoles > 0) {
+        details += ` · Khôi phục ${restoredRoles} vai trò giám khảo/mentor`;
       }
     } else if (logDetails.length > 0) {
       if (isTimeUpdated && logDetails.every(detail => detail.includes('Thời gian'))) {
