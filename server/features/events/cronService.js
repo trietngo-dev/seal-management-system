@@ -13,33 +13,7 @@ const { MOCK_PROVIDER } = aiService;
 const Team = mongoose.model('Team');
 const Event = mongoose.model('Event');
 
-/**
- * Downgrades all active judge/mentor roles of an event to participant when the event completes.
- */
-async function downgradeEventRolesToParticipant(eventId) {
-  const EventRole = mongoose.model('EventRole');
-  const targetRoles = await EventRole.find({
-    eventId,
-    role: { $in: ['judge', 'mentor'] },
-    status: 'active'
-  });
-
-  for (const roleRecord of targetRoles) {
-    const participantExists = await EventRole.findOne({
-      userId: roleRecord.userId,
-      eventId: roleRecord.eventId,
-      role: 'participant',
-      status: 'active'
-    });
-
-    if (participantExists) {
-      await EventRole.deleteOne({ _id: roleRecord._id });
-    } else {
-      roleRecord.role = 'participant';
-      await roleRecord.save();
-    }
-  }
-}
+const { downgradeEventRolesToParticipant } = require('./eventRoleLifecycle');
 
 /**
  * Automatically kicks all student team members and mentors from GitHub repositories

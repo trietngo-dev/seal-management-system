@@ -391,7 +391,7 @@ async function sendTeamInvitation(email, teamName, inviteLink, leaderName = null
     to: email,
     subject: `[SEAL Hackathon] Lời mời tham gia đội thi "${teamName}"`,
     html: buildBaseEmailTemplate({
-      headerTitle: 'SEAL Hackathon Summer 2026',
+      headerTitle: 'SEAL Hackathon Fall 2026',
       contentHtml
     })
   };
