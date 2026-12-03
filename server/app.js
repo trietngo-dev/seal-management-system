@@ -66,6 +66,20 @@ mongoose
       mongoUri.split("@").pop(),
     );
 
+    // Rubrics are unique per (round, track) now. A database created before that still has
+    // the old unique roundId_1 index, which allows only one rubric per round: drop it.
+    try {
+      const rubrics = mongoose.connection.db.collection('rubrics');
+      const indexes = await rubrics.indexes().catch(() => []);
+      if (indexes.some((index) => index.name === 'roundId_1')) {
+        await mongoose.model('Rubric').createIndexes();
+        await rubrics.dropIndex('roundId_1');
+        console.log("Dropped legacy rubrics index roundId_1 (one rubric per round).");
+      }
+    } catch (err) {
+      console.error("Could not drop legacy rubrics index roundId_1:", err.message);
+    }
+
     // Default system admin (admin@seal.com). Its password comes from DEFAULT_ADMIN_PASSWORD
     // and is re-applied on every start, so .env stays the source of truth.
     try {
