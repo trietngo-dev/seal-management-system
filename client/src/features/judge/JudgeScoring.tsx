@@ -427,7 +427,7 @@ export default function JudgeScoring() {
     }
 
     const offStepCodes = criteria
-      .filter((c: any, i: number) => !isOnScoreStep(details[i].scoreValue))
+      .filter((_c: any, i: number) => !isOnScoreStep(details[i].scoreValue))
       .map((c: any) => c.code);
     if (offStepCodes.length > 0) {
       setMessage({ type: 'error', text: `Điểm phải theo nấc 0,5 (vd. 7 hoặc 7,5). Kiểm tra lại: ${offStepCodes.join(', ')}.` });
