@@ -14,7 +14,9 @@ const dbTools = require('./tools/dbTools');
 
 const ALLOWED_QUALITATIVE_GRADES = new Set(['Xuất sắc', 'Tốt', 'Khá', 'Trung bình', 'Yếu']);
 // Grades map to a fraction of the criterion's maxScore so any rubric scale works
-// (on a 5-point scale: 5/4/3/2/1, thresholds 4.5/3.5/2.5/1.5).
+// (on the official 10-point scale: 10/8/6/4/2, thresholds 9/7/5/3).
+// Used only when a criterion has no maxScore of its own (criteria default to 10).
+const DEFAULT_CRITERION_MAX_SCORE = 10;
 const GRADE_TO_SCORE_RATIO = {
   'Xuất sắc': 1,
   'Tốt': 0.8,
@@ -23,8 +25,9 @@ const GRADE_TO_SCORE_RATIO = {
   'Yếu': 0.2
 };
 
-function qualitativeGradeForScore(score, maxScore = 5) {
-  const ratio = maxScore > 0 ? score / maxScore : 0;
+function qualitativeGradeForScore(score, maxScore = DEFAULT_CRITERION_MAX_SCORE) {
+  const max = Number(maxScore) > 0 ? Number(maxScore) : DEFAULT_CRITERION_MAX_SCORE;
+  const ratio = score / max;
   if (ratio >= 0.9) return 'Xuất sắc';
   if (ratio >= 0.7) return 'Tốt';
   if (ratio >= 0.5) return 'Khá';
@@ -227,7 +230,7 @@ function normalizeAggregateReviewV2(result, criteria = []) {
       .map(level => Number(level.minScore))
       .filter(Number.isFinite);
     const rubricMinimum = rubricMinimums.length > 0 ? Math.min(...rubricMinimums) : 0;
-    const maxScore = Number(criterion.maxScore) || 5;
+    const maxScore = Number(criterion.maxScore) || DEFAULT_CRITERION_MAX_SCORE;
 
     let suggestedScore = Number(entry.suggested_score);
     if (!Number.isFinite(suggestedScore) || suggestedScore < rubricMinimum || suggestedScore > maxScore) {
@@ -684,7 +687,7 @@ async function analyzeTeamAggregate(teamId, commits, priorReviews, options = {})
     const criteriaComments = {};
     const rubricScores = {};
     activeCriteria.forEach(c => {
-      const maxScore = Number(c.maxScore) || 5;
+      const maxScore = Number(c.maxScore) || DEFAULT_CRITERION_MAX_SCORE;
       const score = Math.round(maxScore * 0.7 * 100) / 100;
       criteriaComments[c.code] = { grade: 'Tốt', suggested_score: score, comment: `[MOCK] Nhận xét giả lập cho tiêu chí ${c.code}.` };
       rubricScores[c.code] = {
@@ -821,6 +824,9 @@ module.exports = {
   // Exposed for unit tests only
   _internal: {
     callN8nWebhook,
+    qualitativeGradeForScore,
+    normalizeAggregateReviewV2,
+    DEFAULT_CRITERION_MAX_SCORE,
     classifyN8nFailure,
     setSleep: (fn) => { sleepFn = fn; }
   }

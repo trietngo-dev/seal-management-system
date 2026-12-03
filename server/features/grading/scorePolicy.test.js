@@ -58,3 +58,29 @@ test('builds a detailed change summary for each criterion', () => {
   assert.equal(summary[0].criterionName, 'Tính đúng đắn');
   assert.deepEqual(summary[0].change, { from: 8, to: 9 });
 });
+
+const { isOnScoreStep, SCORE_STEP } = require('./scorePolicy');
+
+test('score step is 0.5', () => {
+  assert.equal(SCORE_STEP, 0.5);
+});
+
+test('accepts every 0.5 step from 0 to 10', () => {
+  for (let i = 0; i <= 20; i++) {
+    assert.equal(isOnScoreStep(i * 0.5), true, `score ${i * 0.5}`);
+  }
+});
+
+test('rejects scores off the 0.5 step', () => {
+  for (const value of [0.1, 7.3, 7.25, 9.99, 0.49]) {
+    assert.equal(isOnScoreStep(value), false, `score ${value}`);
+  }
+});
+
+test('tolerates float noise and rejects non-numbers', () => {
+  assert.equal(isOnScoreStep(0.1 + 0.2 + 7.2), true); // 7.5 with float error
+  assert.equal(isOnScoreStep(7.499999999999), true);
+  assert.equal(isOnScoreStep(NaN), false);
+  assert.equal(isOnScoreStep('7.5'), false);
+  assert.equal(isOnScoreStep(undefined), false);
+});

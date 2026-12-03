@@ -1,5 +1,19 @@
 const LOCKED_SCORE_EDITORS = ['system_admin', 'student_assistant'];
 
+// Official rule: every criterion is scored in 0.5 steps (0, 0.5, 1, …, 10).
+const SCORE_STEP = 0.5;
+
+/** True when value is a multiple of the score step (tolerates float noise such as 7.499999999). */
+function isOnScoreStep(value, step = SCORE_STEP) {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return false;
+  const units = value / step;
+  return Math.abs(units - Math.round(units)) < 1e-9;
+}
+
+function scoreStepMessage(criterionName) {
+  return `Điểm tiêu chí "${criterionName}" phải theo nấc 0,5 (ví dụ 7 hoặc 7,5).`;
+}
+
 function validateScoreSubmissionPolicy(existingScores, actorRole, targetJudgeId) {
   if (!Array.isArray(existingScores) || existingScores.length === 0) {
     return { allowed: true };
@@ -59,6 +73,9 @@ function buildScoreChangeSummary(previousScore, nextScore, criteriaList = []) {
 }
 
 module.exports = {
+  SCORE_STEP,
+  isOnScoreStep,
+  scoreStepMessage,
   validateScoreSubmissionPolicy,
   buildScoreChangeSummary,
 };

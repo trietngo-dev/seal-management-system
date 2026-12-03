@@ -13,6 +13,9 @@ const RubricSchema = new Schema(
     version: { type: Number, default: 1 },
     isActive: { type: Boolean, default: true },
     isLocked: { type: Boolean, default: false },
+    // Set on a rubric copied into a later round for the teams of a qualifying track
+    // (trackId is then that qualifying track). The copy is edited independently.
+    carriedFromRubricId: { type: Schema.Types.ObjectId, ref: "Rubric" },
     createdBy: { type: Schema.Types.ObjectId, ref: "User" },
     lockedBy: { type: Schema.Types.ObjectId, ref: "User" },
     lockedAt: { type: Date },

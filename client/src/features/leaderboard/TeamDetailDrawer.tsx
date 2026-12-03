@@ -1,3 +1,4 @@
+import { formatFinalScore, formatTrackScore } from "../shared/scoreFormat";
 import { useState, useEffect } from "react";
 import axios from "axios";
 import {
@@ -25,6 +26,7 @@ interface TeamDetailDrawerProps {
     rank?: number;
     displayRank?: number;
     averageScore?: number;
+    finalScore?: number;
     trackName?: string;
     isAdvanced?: boolean;
     judgeCount?: number;
@@ -110,8 +112,7 @@ export default function TeamDetailDrawer({
   }, [teamId, roundId, token, canSeeDetailedInfo]);
 
   const displayRank = rankData?.displayRank ?? rankData?.rank ?? "—";
-  const displayScore =
-    rankData?.averageScore != null ? rankData.averageScore.toFixed(2) : "—";
+  const displayScore = formatFinalScore(rankData);
 
   return (
     <div className="fixed inset-0 z-9999 flex items-center justify-center bg-black/55 backdrop-blur-xs p-4 md:p-5 animate-fade-in font-mono">
@@ -319,10 +320,7 @@ export default function TeamDetailDrawer({
                                 GK: {js.judge?.fullName || "Ẩn danh"}
                               </span>
                               <span className="font-black text-orange-600 font-mono-tech text-xs md:text-sm">
-                                {js.score?.totalWeightedScore != null
-                                  ? js.score.totalWeightedScore.toFixed(2)
-                                  : "—"}{" "}
-                               / 100đ
+                                {formatTrackScore(js.score?.totalWeightedScore)}đ
                               </span>
                             </div>
 
@@ -360,7 +358,7 @@ export default function TeamDetailDrawer({
                           Điểm Bạn Đã Chấm
                         </span>
                         <span className="font-black text-orange-600 font-mono-tech text-sm md:text-base">
-                          {scoreData.score.totalWeightedScore?.toFixed(2) ?? "—"}đ
+                          {formatTrackScore(scoreData.score.totalWeightedScore)}đ
                         </span>
                       </div>
 

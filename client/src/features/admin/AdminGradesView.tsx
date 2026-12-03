@@ -1,3 +1,4 @@
+import { excelRound, formatTrackScore } from "../shared/scoreFormat";
 import { useState, useEffect, useCallback } from 'react';
 import axios from 'axios';
 import {
@@ -230,7 +231,7 @@ export default function AdminGradesView({ user, roles = [] }: AdminGradesViewPro
         axios.get(
           `http://localhost:5000/api/rubrics/round/${roundId}`,
           {
-            params: { trackId: selectedTeamObj?.trackId?._id || selectedTeamObj?.trackId || undefined },
+            params: { trackId: selectedTeamObj?.trackId?._id || selectedTeamObj?.trackId || undefined, teamId },
             headers: { Authorization: `Bearer ${token}` }
           }
         ).catch(err => {
@@ -271,7 +272,8 @@ export default function AdminGradesView({ user, roles = [] }: AdminGradesViewPro
   const calculateFinalAverage = () => {
     if (!gradingsData || !gradingsData.gradings || gradingsData.gradings.length === 0) return 0;
     const totalWeightedSum = gradingsData.gradings.reduce((sum: number, g: any) => sum + (g.score?.totalWeightedScore || 0), 0);
-    return Math.round((totalWeightedSum / gradingsData.gradings.length) * 100) / 100;
+    // Official final score: ROUND(unrounded average of the judges' track scores, 1)
+    return excelRound(totalWeightedSum / gradingsData.gradings.length, 1).toFixed(1);
   };
 
   const handleExportGradingSheet = async (forActiveJudge: boolean) => {
@@ -640,9 +642,9 @@ export default function AdminGradesView({ user, roles = [] }: AdminGradesViewPro
                               </span>
                             </div>
                             <div className="text-right shrink-0">
-                              <span className="text-xs text-slate-450 block font-mono">Điểm trung bình:</span>
+                              <span className="text-xs text-slate-450 block font-mono">Điểm Track:</span>
                               <span className="text-xl font-black text-cyan-400 font-mono">
-                                {g.score?.totalWeightedScore || 0}
+                                {formatTrackScore(g.score?.totalWeightedScore, "0")}
                               </span>
                               <span className="text-slate-550 text-xs font-bold font-mono"> / {gradingsData.rubric?.maxCriterionScore || 10}đ</span>
                             </div>

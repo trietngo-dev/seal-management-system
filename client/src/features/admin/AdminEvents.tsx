@@ -1231,7 +1231,8 @@ export default function AdminEvents({
         ]
     );
     setEditSpecialPrizes(
-      eventObj.specialPrizes && eventObj.specialPrizes.length > 0
+      // An empty list is a saved choice (all special categories removed), not "unset"
+      Array.isArray(eventObj.specialPrizes)
         ? eventObj.specialPrizes
         : [
           { title: "HẠNG MỤC ĐẶC BIỆT", description: "Vinh danh dành cho thí sinh đồng hành trọn vẹn 3 mùa giải (Fall 2025, Spring 2026, Summer 2026)." },
@@ -1969,10 +1970,16 @@ export default function AdminEvents({
       setCriteria([]);
       return;
     }
-    // Only use the track scope if that track belongs to the round being fetched
+    // Use the track scope if that track belongs to the round being fetched, or to an earlier
+    // round: its teams carry their qualifying track's rubric into this round.
     const scopeTrack = tracks.find((t: any) => t._id === selectedRubricTrackId);
+    const roundOrderOf = (id: any) => rounds.find((r: any) => String(r._id) === String(id))?.order;
+    const fetchedRoundOrder = roundOrderOf(roundToFetch);
+    const scopeTrackRoundOrder = scopeTrack ? roundOrderOf(scopeTrack.roundId?._id || scopeTrack.roundId) : undefined;
     const scopeTrackId =
-      scopeTrack && String(scopeTrack.roundId?._id || scopeTrack.roundId) === String(roundToFetch)
+      scopeTrack &&
+      (String(scopeTrack.roundId?._id || scopeTrack.roundId) === String(roundToFetch) ||
+        (scopeTrackRoundOrder !== undefined && fetchedRoundOrder !== undefined && scopeTrackRoundOrder < fetchedRoundOrder))
         ? scopeTrack._id
         : undefined;
     try {

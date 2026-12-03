@@ -29,7 +29,20 @@ const Track = mongoose.model("Track");
 const EventRole = mongoose.model("EventRole");
 const { authenticateToken } = require("../auth/authMiddleware");
 const { isEventStaff } = require("../teams/teamAccess");
-const { rubricScopeFilter, findActiveRubric } = require("./rubricResolver");
+const {
+  rubricScopeFilter,
+  findActiveRubric,
+  findRubricForTeam,
+  carryRubricsToRound,
+} = require("./rubricResolver");
+const {
+  SCORE_BANDS,
+  TRACK_RUBRICS,
+  DESCRIPTION_HEADER,
+  bandHeader,
+  isDescriptionHeader,
+  buildTrackTemplateRows,
+} = require("./rubricTemplates");
 
 function toNumber(value, fallback) {
   if (value === undefined || value === null || value === "") return fallback;
@@ -40,6 +53,17 @@ function toNumber(value, fallback) {
 // Rubrics decide how every team is scored, so only organisers may change them.
 async function canManageRubric(req, eventId) {
   return isEventStaff(req.user, eventId);
+}
+
+/**
+ * A rubric of a round is scoped to one of that round's tracks, or to a track of an
+ * earlier round of the same event: the rubric that track's teams carry into this round.
+ */
+async function isRubricScopeTrack(track, round) {
+  if (String(track.roundId) === String(round._id)) return true;
+  if (String(track.eventId) !== String(round.eventId)) return false;
+  const trackRound = await Round.findById(track.roundId).select("order");
+  return !!trackRound && trackRound.order < round.order;
 }
 
 async function loadRubricOr404(rubricId, res) {
@@ -118,11 +142,96 @@ router.get("/", authenticateToken, async (req, res) => {
     if (req.query.isActive !== undefined)
       filter.isActive = req.query.isActive === "true";
 
-    const rubrics = await Rubric.find(filter).sort({ createdAt: -1 });
-    res.json(rubrics);
+    const rubrics = await Rubric.find(filter)
+      .sort({ createdAt: -1 })
+      .populate("eventId", "name")
+      .populate("roundId", "name order")
+      .populate("trackId", "name roundId")
+      .lean();
+
+    // How many criteria each rubric has, so the admin can see which scopes are configured
+    const counts = await Criterion.aggregate([
+      { $match: { rubricId: { $in: rubrics.map((r) => r._id) } } },
+      { $group: { _id: "$rubricId", count: { $sum: 1 } } },
+    ]);
+    const countById = new Map(counts.map((c) => [String(c._id), c.count]));
+    res.json(rubrics.map((r) => ({ ...r, criteriaCount: countById.get(String(r._id)) || 0 })));
   } catch (error) {
     console.error("List Rubrics Error:", error.message);
     res.status(500).json({ message: "Server error retrieving rubrics." });
+  }
+});
+
+/**
+ * POST /api/rubrics/carry
+ * Copies a qualifying track's rubric into a later round now, so the admin can edit the
+ * copy before the round is advanced. Advancing keeps an existing copy as it is.
+ * Body: roundId (target round), trackId (the qualifying track)
+ */
+router.post("/carry", authenticateToken, async (req, res) => {
+  const { roundId, trackId } = req.body;
+  if (!mongoose.Types.ObjectId.isValid(roundId) || !mongoose.Types.ObjectId.isValid(trackId)) {
+    return res.status(400).json({ message: "Thiếu vòng thi hoặc bảng đấu." });
+  }
+
+  try {
+    const round = await Round.findById(roundId);
+    if (!round) return res.status(404).json({ message: "Round not found." });
+    const track = await Track.findById(trackId);
+    if (!track) return res.status(404).json({ message: "Track not found." });
+
+    if (!(await canManageRubric(req, round.eventId))) {
+      return res.status(403).json({ message: "Unauthorized. Coordinator role required." });
+    }
+
+    const trackRound = await Round.findById(track.roundId);
+    if (!trackRound || String(trackRound.eventId) !== String(round.eventId) || trackRound.order >= round.order) {
+      return res.status(400).json({ message: "Chỉ mang được rubric của bảng thuộc vòng trước sang vòng này." });
+    }
+
+    if (await Rubric.exists({ ...rubricScopeFilter(round._id, track._id), isActive: true })) {
+      return res.status(400).json({ message: `Bảng "${track.name}" đã có rubric ở vòng "${round.name}".` });
+    }
+
+    // Copy from the round just before the target (it holds the latest version of this
+    // track's rubric), falling back to the track's own round.
+    const previousRound = await Round.findOne({ eventId: round.eventId, order: { $lt: round.order } }).sort({ order: -1 });
+    let result = await carryRubricsToRound({
+      fromRoundId: previousRound ? previousRound._id : trackRound._id,
+      toRoundId: round._id,
+      homeTrackIds: [track._id],
+      actorId: req.user._id,
+    });
+    if (result.carried.length === 0 && previousRound && String(previousRound._id) !== String(trackRound._id)) {
+      result = await carryRubricsToRound({
+        fromRoundId: trackRound._id,
+        toRoundId: round._id,
+        homeTrackIds: [track._id],
+        actorId: req.user._id,
+      });
+    }
+    if (result.carried.length === 0) {
+      return res.status(404).json({ message: `Bảng "${track.name}" chưa có rubric ở vòng trước để sao chép.` });
+    }
+
+    const rubric = result.carried[0];
+    try {
+      await new (mongoose.model("EventLog"))({
+        eventId: round.eventId,
+        actorId: req.user._id,
+        action: "create_rubric",
+        type: "operation",
+        details: `Sao chép Rubric "${rubric.name}" của bảng "${track.name}" sang vòng "${round.name}".`,
+      }).save();
+    } catch (logErr) {
+      console.error("EventLog Error:", logErr.message);
+    }
+
+    const criteria = await Criterion.find({ rubricId: rubric._id }).sort({ order: 1, createdAt: 1 });
+    res.status(201).json({ rubric, criteria });
+  } catch (error) {
+    console.error("Carry Rubric Error:", error.message);
+    res.status(500).json({ message: "Lỗi khi sao chép rubric sang vòng sau." });
   }
 });
 
@@ -167,7 +276,7 @@ router.post("/", authenticateToken, async (req, res) => {
       const track = await Track.findById(validTrackId);
       if (!track) return res.status(404).json({ message: "Track not found." });
 
-      if (track.roundId.toString() !== roundId.toString()) {
+      if (!(await isRubricScopeTrack(track, round))) {
         return res
           .status(400)
           .json({
@@ -250,10 +359,19 @@ router.get("/round/:roundId", authenticateToken, async (req, res) => {
   try {
     // trackId: rubric applying to that track (its own, else the round-wide one).
     // exact=true: only that scope, used by the admin editor to manage each rubric separately.
-    const { trackId, exact } = req.query;
-    const rubric = exact === "true"
-      ? await Rubric.findOne({ ...rubricScopeFilter(req.params.roundId, trackId), isActive: true })
-      : await findActiveRubric(req.params.roundId, trackId);
+    // teamId: the rubric that team is graded with (it follows the team from its qualifying track).
+    const { trackId, exact, teamId } = req.query;
+    let rubric;
+    if (exact === "true") {
+      rubric = await Rubric.findOne({ ...rubricScopeFilter(req.params.roundId, trackId), isActive: true });
+    } else if (teamId && mongoose.Types.ObjectId.isValid(teamId)) {
+      const team = await mongoose.model("Team").findById(teamId).select("trackId originalTrackId");
+      rubric = team
+        ? await findRubricForTeam(req.params.roundId, team)
+        : await findActiveRubric(req.params.roundId, trackId);
+    } else {
+      rubric = await findActiveRubric(req.params.roundId, trackId);
+    }
     if (!rubric) {
       return res
         .status(404)
@@ -792,97 +910,46 @@ router.get('/:rubricId/export', authenticateToken, async (req, res) => {
 });
 
 /**
- * GET /api/rubrics/template/download
- * Download file Excel template mẫu cho import criteria
+ * GET /api/rubrics/template/download?track=1|2|3
+ * Excel template of one track's official rubric: T1–T8, 12.5% each, scored 0–10
+ * with the shared score bands. The criteria sheet comes first (the import reads it).
  */
 router.get('/template/download', authenticateToken, async (req, res) => {
   try {
+    const trackNo = ['1', '2', '3'].includes(String(req.query.track)) ? Number(req.query.track) : 1;
+    const track = TRACK_RUBRICS[trackNo];
     const wb = XLSX.utils.book_new();
 
-    // Header row matching the new format exactly (1-row header)
-    const headers = [
-      ["Mã", "Tiêu chí", "Trọng số", "Điểm 5", "Điểm 4", "Điểm 3", "Điểm 2", "Điểm 1"]
-    ];
-
-    // Data rows matching the new format exactly
-    const sampleData = [
-      [
-        "R2_01",
-        "Độ hoàn thiện và ổn định của sản phẩm",
-        "25%",
-        "Sản phẩm hoàn thiện, hoạt động ổn định, xử lý đầy đủ các luồng chính và vượt qua tốt kịch bản đánh giá.",
-        "Sản phẩm tương đối hoàn thiện; có lỗi nhỏ nhưng không ảnh hưởng lớn đến kết quả.",
-        "Có đầy đủ chức năng chính nhưng còn lỗi hoặc thiếu một số phần phụ.",
-        "Sản phẩm chưa hoàn thiện; lỗi xảy ra thường xuyên và ảnh hưởng đến quá trình sử dụng.",
-        "Sản phẩm không thể vận hành hoặc không đủ chức năng để đánh giá."
-      ],
-      [
-        "R2_02",
-        "Năng lực phân tích và hỗ trợ quyết định của AI",
-        "25%",
-        "AI phân tích chính xác, xác định được bất thường hoặc rủi ro, hỗ trợ chẩn đoán và đề xuất hành động phù hợp.",
-        "AI hỗ trợ tốt việc phân tích và ra quyết định; còn hạn chế nhỏ về độ sâu hoặc tính nhất quán.",
-        "AI đưa ra kết quả cơ bản nhưng còn chung chung hoặc giá trị hỗ trợ quyết định chưa cao.",
-        "Kết quả phân tích thiếu chính xác; đề xuất chưa hợp lý khó áp dụng.",
-        "AI không hỗ trợ hiệu quả cho việc phân tích hoặc ra quyết định."
-      ],
-      [
-        "R2_03",
-        "Độ tin cậy, an toàn và khả năng giải thích",
-        "20%",
-        "Kết quả AI có thể kiểm chứng; hệ thống giải thích rõ cơ sở phân tích, xử lý tốt dữ liệu bất thường và hạn chế cảnh báo sai.",
-        "Kết quả nhìn chung đáng tin cậy; có khả năng giải thích nhưng chưa đầy đủ ở một số tình huống.",
-        "Có kiểm soát cơ bản nhưng giải thích còn hạn chế; đôi lúc xuất hiện kết quả thiếu nhất quán.",
-        "Thiếu cơ chế kiểm chứng; cảnh báo sai hoặc kết quả khó giải thích.",
-        "Kết quả không đáng tin cậy; không có khả năng giải thích hoặc kiểm soát lỗi."
-      ],
-      [
-        "R2_04",
-        "Tính sáng tạo, khả năng mở rộng và ứng dụng thực tế",
-        "15%",
-        "Giải pháp có điểm khác biệt rõ ràng; kiến trúc có thể mở rộng và có tiềm năng triển khai thực tế cao.",
-        "Có yếu tố sáng tạo; phương án mở rộng và ứng dụng tương đối khả thi.",
-        "Giải pháp an toàn, phổ biến; khả năng mở rộng và ứng dụng ở mức chấp nhận được.",
-        "Ít sáng tạo; phương án mở rộng chưa rõ ràng hoặc khó triển khai thực tế.",
-        "Không có điểm mới; không thể mở rộng hoặc áp dụng trong thực tế."
-      ],
-      [
-        "R2_05",
-        "Kỹ năng Demo, trình bày và phản biện",
-        "15%",
-        "Demo trôi chảy; trình bày thuyết phục; trả lời rõ ràng và bảo vệ tốt các quyết định kỹ thuật, sản phẩm.",
-        "Demo và trình bày tốt; trả lời được phần lớn câu hỏi nhưng còn thiếu chiều sâu ở một số nội dung.",
-        "Trình bày ở mức cơ bản; trả lời được các câu hỏi trực tiếp nhưng phản biện còn hạn chế.",
-        "Demo thiếu ổn định; trình bày rời rạc, lúng túng khi trả lời câu hỏi.",
-        "Không demo hoặc không trả lời được các câu hỏi chính của Ban Giám khảo."
-      ]
-    ];
-
-    const wsData = [...headers, ...sampleData];
-    const ws = XLSX.utils.aoa_to_sheet(wsData);
-
-    // No merged cells in the new template
+    const ws = XLSX.utils.aoa_to_sheet(buildTrackTemplateRows(trackNo));
     ws['!merges'] = [];
-
-    // Set column widths
     ws['!cols'] = [
-      { wch: 10 }, // A - Mã
-      { wch: 35 }, // B - Tiêu chí
-      { wch: 12 }, // C - Trọng số
-      { wch: 30 }, // D - Điểm 5
-      { wch: 30 }, // E - Điểm 4
-      { wch: 30 }, // F - Điểm 3
-      { wch: 30 }, // G - Điểm 2
-      { wch: 30 }, // H - Điểm 1
+      { wch: 8 },  // A - Mã
+      { wch: 32 }, // B - Tiêu chí
+      { wch: 10 }, // C - Trọng số
+      { wch: 45 }, // D - Mô tả tiêu chí
+      ...SCORE_BANDS.map(() => ({ wch: 34 })),
     ];
-
     styleWorksheet(ws, 1);
+    XLSX.utils.book_append_sheet(wb, ws, `Track${trackNo}_Rubric`);
 
-    XLSX.utils.book_append_sheet(wb, ws, 'R1_Rubrics');
+    const guide = XLSX.utils.aoa_to_sheet([
+      [`RUBRIC CHẤM ĐIỂM – THANG 10 – ${track.title.toUpperCase()}`],
+      [],
+      ['• Mỗi tiêu chí chấm 0–10 theo nấc 0,5; 8 tiêu chí T1–T8 có trọng số bằng nhau (12,5%).'],
+      ['• Điểm Track mỗi giám khảo = (T1 + T2 + … + T8) / 8. Thiếu bất kỳ tiêu chí nào thì lượt chấm chưa hợp lệ; 0 là điểm hợp lệ.'],
+      ['• Điểm cuối của đội = ROUND(trung bình điểm Track của các giám khảo hợp lệ, 1).'],
+      ['• Nửa điểm thuộc mức thấp hơn (vd. 3,5 vẫn là "Cơ bản"; 9,5 vẫn là "Rất tốt").'],
+      [],
+      ['Cách dùng file: giữ nguyên dòng tiêu đề của sheet đầu tiên; cột D "Mô tả tiêu chí" là tuỳ chọn; từ cột E là các mức điểm dạng "Nhãn (min - max)".'],
+      [],
+      ['Mức điểm', 'Khoảng điểm', 'Mô tả'],
+      ...SCORE_BANDS.map((band) => [band.label, `${band.minScore} – ${band.maxScore}`, band.description]),
+    ]);
+    guide['!cols'] = [{ wch: 24 }, { wch: 14 }, { wch: 110 }];
+    XLSX.utils.book_append_sheet(wb, guide, 'HUONG_DAN');
 
     const buffer = XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' });
-
-    res.setHeader('Content-Disposition', 'attachment; filename=Template_Criteria.xlsx');
+    res.setHeader('Content-Disposition', `attachment; filename=Template_Rubric_Track${trackNo}.xlsx`);
     res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
     res.send(Buffer.from(buffer));
   } catch (error) {
@@ -1052,8 +1119,11 @@ router.post('/:rubricId/import-criteria', authenticateToken, upload.single('file
     const gradingLevelRegex = /^(.+?)\s*\(\s*([\d.]+)\s*-\s*([\d.]+)\s*\)$/;
     const diemRegex = /^Điểm\s*([\d.]+)$/i;
     const numericRegex = /^([\d.]+)$/;
+    // Optional "Mô tả tiêu chí" column (from D on) holds the criterion description, not a level
+    const descColIdx = headerRow.findIndex((h, idx) => idx >= 3 && isDescriptionHeader(h));
 
     for (let col = 3; col < headerRow.length; col++) {
+      if (col === descColIdx) continue;
       const headerVal = String(headerRow[col] || '').trim();
       if (!headerVal) continue; // skip empty columns
 
@@ -1106,7 +1176,7 @@ router.post('/:rubricId/import-criteria', authenticateToken, upload.single('file
 
     if (gradingLevelDefs.length === 0) {
       return res.status(400).json({
-        message: 'Không tìm thấy định nghĩa mức điểm nào bắt đầu từ cột D.',
+        message: 'Không tìm thấy định nghĩa mức điểm nào (các cột sau Trọng số / Mô tả tiêu chí).',
       });
     }
 
@@ -1194,6 +1264,7 @@ router.post('/:rubricId/import-criteria', authenticateToken, upload.single('file
         rubricId: rubric._id,
         code,
         name,
+        description: descColIdx >= 0 ? String(row[descColIdx] || '').trim() : undefined,
         weight,
         maxScore: maxScoreFromExcel || rubric.maxCriterionScore || 10,
         order: nextOrder++,
@@ -1246,6 +1317,7 @@ router.post('/:rubricId/import-criteria', authenticateToken, upload.single('file
       const existing = existingCriteria.find((c) => c.code.toUpperCase() === item.code);
       if (existing) {
         existing.name = item.name;
+        if (item.description !== undefined) existing.description = item.description;
         existing.weight = item.weight;
         existing.gradingLevels = item.gradingLevels;
         existing.maxScore = item.maxScore;
@@ -1326,28 +1398,23 @@ router.get('/:rubricId/export-criteria', authenticateToken, async (req, res) => 
         maxScore: lvl.maxScore
       }));
     } else {
-      // Default fallback grading levels definitions (new 5-point scale)
-      gradingLevelDefs = [
-        { label: 'Điểm 5', minScore: 5.0, maxScore: 5.0 },
-        { label: 'Điểm 4', minScore: 4.0, maxScore: 4.0 },
-        { label: 'Điểm 3', minScore: 3.0, maxScore: 3.0 },
-        { label: 'Điểm 2', minScore: 2.0, maxScore: 2.0 },
-        { label: 'Điểm 1', minScore: 1.0, maxScore: 1.0 }
-      ];
+      // Default: the official shared score bands of the 0–10 scale
+      gradingLevelDefs = SCORE_BANDS.map(({ label, minScore, maxScore }) => ({ label, minScore, maxScore }));
     }
 
     // 4. Create Workbook & Worksheet
     const wb = XLSX.utils.book_new();
 
     // Headers Construction (new 1-row header format)
-    const headers = [['Mã', 'Tiêu chí', 'Trọng số', ...gradingLevelDefs.map(def => def.label)]];
+    // Level headers keep their score range ("Rất tốt (8 - 9.5)") so a re-import restores them exactly
+    const headers = [['Mã', 'Tiêu chí', 'Trọng số', DESCRIPTION_HEADER, ...gradingLevelDefs.map(bandHeader)]];
 
     // Data rows
     const dataRows = [];
     for (const c of criteria) {
       const percentWeight = c.weight > 1 ? c.weight : c.weight * 100;
       const formattedWeight = `${percentWeight}%`;
-      const row = [c.code, c.name, formattedWeight];
+      const row = [c.code, c.name, formattedWeight, c.description || ''];
       for (const def of gradingLevelDefs) {
         const match = c.gradingLevels && c.gradingLevels.find(
           lvl => lvl.label === def.label &&
@@ -1370,6 +1437,7 @@ router.get('/:rubricId/export-criteria', authenticateToken, async (req, res) => 
       { wch: 10 }, // A - Mã
       { wch: 35 }, // B - Tiêu chí
       { wch: 12 }, // C - Trọng số
+      { wch: 45 }, // D - Mô tả tiêu chí
     ];
     for (let i = 0; i < gradingLevelDefs.length; i++) {
       ws['!cols'].push({ wch: 30 });

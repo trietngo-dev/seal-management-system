@@ -1,3 +1,4 @@
+import { formatTrackScore } from "../shared/scoreFormat";
 import { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import { useParams, useNavigate, useSearchParams } from 'react-router-dom';
 import axios from 'axios';
@@ -93,7 +94,8 @@ export default function JudgeScoring() {
       }
     });
 
-    const averageScore = weightTotal > 0 ? (weightedSum / weightTotal).toFixed(2) : '0.00';
+    // A judge's track score is not rounded (only the team's final score is)
+    const averageScore = weightTotal > 0 ? formatTrackScore(weightedSum / weightTotal) : '0';
     const averageMax = weightTotal > 0 ? (weightedMax / weightTotal).toFixed(1) : defaultMax.toFixed(1);
 
     return {
@@ -157,7 +159,7 @@ export default function JudgeScoring() {
       .catch((err: any) => console.error('Error fetching event details:', err));
   }, [selectedEventId, queryRoundId]);
 
-  // Rubric depends on the team's track (track-specific rubric, else the round-wide one)
+  // Rubric depends on the team (its qualifying track's rubric, else its current track's, else the round-wide one)
   const teamTrackId: string | null = team ? (team.trackId?._id || team.trackId || '') : null;
 
   // Fetch rubric/criteria
@@ -169,9 +171,9 @@ export default function JudgeScoring() {
     setScores({});
     setOverallComment('');
 
-    // Fetch Rubric for round and the team's track
+    // Fetch the team's rubric for this round: it follows the team from its qualifying track
     axios.get(`http://localhost:5000/api/rubrics/round/${selectedRoundId}`, {
-      params: { trackId: teamTrackId || undefined },
+      params: { trackId: teamTrackId || undefined, teamId: teamId || undefined },
       headers: { Authorization: `Bearer ${token}` }
     })
       .then((res: any) => {
@@ -197,7 +199,7 @@ export default function JudgeScoring() {
         setSelectedCriterionId('summary');
         console.error('Error fetching rubric:', err);
       });
-  }, [selectedRoundId, teamTrackId, token]);
+  }, [selectedRoundId, teamTrackId, teamId, token]);
 
   // Fetch commits & AI reports for active team
   useEffect(() => {
@@ -400,6 +402,9 @@ export default function JudgeScoring() {
     }
   };
 
+  // Official rule: each criterion is scored in 0.5 steps (0, 0.5, …, 10); the server enforces it too.
+  const isOnScoreStep = (value: number) => Math.abs(value * 2 - Math.round(value * 2)) < 1e-9;
+
   const handleSubmitScores = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
     if (!teamId || !selectedRoundId || !rubric) return;
@@ -421,6 +426,15 @@ export default function JudgeScoring() {
       return;
     }
 
+    const offStepCodes = criteria
+      .filter((c: any, i: number) => !isOnScoreStep(details[i].scoreValue))
+      .map((c: any) => c.code);
+    if (offStepCodes.length > 0) {
+      setMessage({ type: 'error', text: `Điểm phải theo nấc 0,5 (vd. 7 hoặc 7,5). Kiểm tra lại: ${offStepCodes.join(', ')}.` });
+      setSaving(false);
+      return;
+    }
+
     try {
       const res = await axios.post(
         'http://localhost:5000/api/grades/submit',
@@ -435,7 +449,7 @@ export default function JudgeScoring() {
       );
 
       setIsGraded(true);
-      setMessage({ type: 'success', text: `Nộp điểm thành công! Tổng điểm: ${res.data.totalWeightedScore}/${rubric ? rubric.maxCriterionScore : 10}` });
+      setMessage({ type: 'success', text: `Nộp điểm thành công! Điểm Track: ${formatTrackScore(res.data.totalWeightedScore)}/${rubric ? rubric.maxCriterionScore : 10}` });
     } catch (err: any) {
       setMessage({ type: 'error', text: err.response?.data?.message || 'Có lỗi khi nộp điểm.' });
     } finally {
@@ -744,7 +758,9 @@ export default function JudgeScoring() {
                                 <div key={c._id} className="flex justify-between items-center text-xs border-b border-slate-200/50 pb-1.5 last:border-0 last:pb-0">
                                   <span className="text-slate-700 font-sans">[{c.code}] {c.name}</span>
                                   <span className="font-bold text-primary font-mono">
-                                    {hasScore ? `${val} / ${c.maxScore}đ` : <span className="text-rose-600 font-normal italic">[Chưa nhập]</span>}
+                                    {hasScore
+                                      ? <span className={isOnScoreStep(parseFloat(val)) ? '' : 'text-rose-600'}>{`${val} / ${c.maxScore}đ`}{isOnScoreStep(parseFloat(val)) ? '' : ' (sai nấc 0,5)'}</span>
+                                      : <span className="text-rose-600 font-normal italic">[Chưa nhập]</span>}
                                   </span>
                                 </div>
                               );
@@ -794,7 +810,7 @@ export default function JudgeScoring() {
                         );
                       }
 
-                      const scoreVal = scores[c._id]?.scoreValue || '';
+                      const scoreVal = scores[c._id]?.scoreValue ?? '';
                       const commentVal = scores[c._id]?.comment || '';
 
                       return (
@@ -814,7 +830,7 @@ export default function JudgeScoring() {
                               <div className="flex items-center gap-3">
                                 <input
                                   type="number"
-                                  step="0.1"
+                                  step="0.5"
                                   min="0"
                                   max={c.maxScore}
                                   required
@@ -827,6 +843,11 @@ export default function JudgeScoring() {
                                 />
                                 <span className="text-lg text-primary font-black font-mono">/ {c.maxScore}đ</span>
                               </div>
+                              {scoreVal !== '' && scoreVal !== undefined && !isNaN(parseFloat(scoreVal)) && !isOnScoreStep(parseFloat(scoreVal)) ? (
+                                <p className="text-xs text-rose-600 font-semibold mt-2">Điểm phải theo nấc 0,5 (vd. 7 hoặc 7,5).</p>
+                              ) : (
+                                <p className="text-[11px] text-slate-400 mt-2">Chấm theo nấc 0,5</p>
+                              )}
                             </div>
 
                             {/* Grading Levels Guides */}
@@ -1393,7 +1414,9 @@ export default function JudgeScoring() {
                                       value.grade === 'Khá' ? 'bg-amber-50 text-amber-700 border border-amber-200' :
                                         value.grade === 'Trung bình' ? 'bg-slate-100 text-slate-600 border border-slate-200' : 'bg-rose-50 text-rose-700 border border-rose-200'
                                     }`}>
-                                    {value.suggested_score !== undefined ? `${value.suggested_score}đ / 5đ — ` : ''}{value.grade}
+                                    {value.suggested_score !== undefined
+                                      ? `${value.suggested_score}đ / ${criteria.find((c: any) => c.code === key)?.maxScore ?? rubric?.maxCriterionScore ?? 10}đ — `
+                                      : ''}{value.grade}
                                   </span>
                                 </div>
                                 {value.comment && (
