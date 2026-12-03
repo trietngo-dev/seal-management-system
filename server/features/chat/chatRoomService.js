@@ -1,4 +1,5 @@
 const mongoose = require('mongoose');
+const { mentorTrackIdsOf, homeTrackIdOf } = require('../teams/teamAccess');
 
 async function ensureChatRoomForTeam(team) {
   const ChatRoom = mongoose.model('ChatRoom');
@@ -13,7 +14,7 @@ async function ensureChatRoomForTeam(team) {
   if (!room) {
     room = new ChatRoom({
       teamId: team._id,
-      trackId: team.trackId,
+      trackId: homeTrackIdOf(team),
       eventId: team.eventId,
       type: 'team_mentor',
       members: memberIds,
@@ -43,8 +44,11 @@ async function ensureChatRoomForTeam(team) {
 
 async function ensureChatRoomsForMentorTrack(mentorUserId, trackId, eventId) {
   const Team = mongoose.model('Team');
-  // Find all confirmed teams in this track
-  const teams = await Team.find({ trackId, status: 'confirmed' });
+  // Find all confirmed teams of this track, including those promoted to a later round
+  const teams = await Team.find({
+    $or: [{ trackId }, { originalTrackId: trackId }],
+    status: 'confirmed',
+  });
   for (const team of teams) {
     await ensureChatRoomForTeam(team);
   }
@@ -174,7 +178,7 @@ async function checkRoomAccess(room, userId, options = {}) {
       const isTrackMentor = await EventRole.findOne({
         userId,
         eventId: team.eventId,
-        trackId: team.trackId,
+        trackId: { $in: mentorTrackIdsOf(team) },
         role: 'mentor',
         status: 'active'
       });

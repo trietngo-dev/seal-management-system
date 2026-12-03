@@ -222,8 +222,9 @@ router.get('/mentor/teams', authenticateToken, async (req, res) => {
     
     // Tìm tất cả các đội đã xác nhận thuộc các bảng đấu này
     const TeamMember = mongoose.model('TeamMember');
+    // Including teams promoted out of these tracks to a later round (originalTrackId)
     const teams = await Team.find({
-      trackId: { $in: trackIds },
+      $or: [{ trackId: { $in: trackIds } }, { originalTrackId: { $in: trackIds } }],
       status: 'confirmed'
     }).populate('trackId', 'name').populate('eventId', 'status');
 
@@ -277,10 +278,11 @@ router.post('/rooms/team', authenticateToken, async (req, res) => {
 
     // Xác thực người dùng là mentor của bảng đấu của đội thi này
     const EventRole = mongoose.model('EventRole');
+    const { mentorTrackIdsOf, homeTrackIdOf } = require('../teams/teamAccess');
     const isMentor = await EventRole.findOne({
       userId,
       eventId: team.eventId,
-      trackId: team.trackId,
+      trackId: { $in: mentorTrackIdsOf(team) },
       role: 'mentor',
       status: 'active'
     });
@@ -300,7 +302,7 @@ router.post('/rooms/team', authenticateToken, async (req, res) => {
         teamId: team._id,
         mentorId: userId,
         eventId: team.eventId,
-        trackId: team.trackId,
+        trackId: homeTrackIdOf(team),
         type: 'team_mentor',
         members: [...memberIds, userId]
       });

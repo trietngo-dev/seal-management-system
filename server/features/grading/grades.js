@@ -44,7 +44,7 @@ const {
   carryRubricsToRound,
   homeTrackIdOf,
 } = require('./rubricResolver');
-const { findJudgeRoleForRound } = require('../teams/teamAccess');
+const { findJudgeRoleForRound, mentorTrackIdsOf } = require('../teams/teamAccess');
 const { summarizeTeamScores, compareStandings } = require('./scoreMath');
 
 const AUTO_GRANT_WINDOW_MS = 5 * 60 * 1000;
@@ -297,12 +297,12 @@ router.get('/team/:teamId/achievements', authenticateToken, async (req, res) => 
       authorized = !!member;
     }
 
-    // Check if team mentor
+    // Check if team mentor (also of the qualifying track the team came from)
     if (!authorized) {
       const mentorRole = await EventRole.findOne({
         userId: req.user._id,
         eventId: team.eventId,
-        trackId: team.trackId,
+        trackId: { $in: mentorTrackIdsOf(team) },
         role: 'mentor',
         status: 'active'
       });

@@ -2989,6 +2989,8 @@ router.get("/all/:eventId", authenticateToken, async (req, res) => {
     }
 
     let query = { eventId: req.params.eventId };
+    // Mentors also see the teams that left their track for a later round
+    let matchOriginalTrack = false;
 
     if (!req.user.isSystemAdmin) {
       const roundId = req.query.roundId;
@@ -3021,11 +3023,8 @@ router.get("/all/:eventId", authenticateToken, async (req, res) => {
       }
 
       if (userRole && userRole.role === "mentor") {
-        const activeRound = await Round.findOne({
-          eventId: req.params.eventId,
-          status: "active",
-        });
-
+        // A mentor keeps its teams in every round: a team promoted to the final moves to
+        // the final track but keeps its qualifying track in originalTrackId.
         const mentorRoles = await EventRole.find({
           userId: req.user._id,
           eventId: req.params.eventId,
@@ -3033,39 +3032,13 @@ router.get("/all/:eventId", authenticateToken, async (req, res) => {
           status: "active",
         });
 
-        const activeRoundMentorRoles = [];
-        if (activeRound) {
-          for (const role of mentorRoles) {
-            if (role.trackId) {
-              const track = await Track.findById(role.trackId);
-              if (
-                track &&
-                track.roundId.toString() === activeRound._id.toString()
-              ) {
-                activeRoundMentorRoles.push(role);
-              }
-            } else {
-              activeRoundMentorRoles.push(role);
-            }
-          }
-        } else {
-          activeRoundMentorRoles.push(...mentorRoles);
-        }
-
-        if (activeRound && activeRoundMentorRoles.length === 0) {
-          return res
-            .status(403)
-            .json({
-              message: "Bạn không được phân công cố vấn ở vòng thi này.",
-            });
-        }
-
-        const trackIds = activeRoundMentorRoles
+        const trackIds = mentorRoles
           .map((r) => r.trackId)
           .filter((id) => id !== null && id !== undefined);
 
         if (trackIds.length > 0) {
           query.trackId = { $in: trackIds };
+          matchOriginalTrack = true;
         } else {
           query.mentorId = req.user._id;
         }
@@ -3222,6 +3195,9 @@ router.get("/all/:eventId", authenticateToken, async (req, res) => {
           { trackId: query.trackId },
           { _id: { $in: teamIdsFromRankings } },
         ];
+        if (matchOriginalTrack) {
+          finalQuery.$or.push({ originalTrackId: query.trackId });
+        }
       } else if (effectiveRoundIdForRanking) {
         const TrackModel = mongoose.model("Track");
         const roundTracks = await TrackModel.find({
@@ -3235,6 +3211,13 @@ router.get("/all/:eventId", authenticateToken, async (req, res) => {
           { _id: { $in: teamIdsFromRankings } },
         ];
       }
+    }
+    if (matchOriginalTrack && finalQuery.trackId) {
+      finalQuery.$or = [
+        { trackId: finalQuery.trackId },
+        { originalTrackId: finalQuery.trackId },
+      ];
+      delete finalQuery.trackId;
     }
 
     const teams = await Team.find(finalQuery)
@@ -3409,23 +3392,16 @@ router.get("/:teamId", authenticateToken, async (req, res) => {
         }
 
         if (roleObj.role === "mentor") {
-          if (roleObj.trackId && activeRound) {
-            const track = await Track.findById(roleObj.trackId);
-            if (
-              track &&
-              track.roundId.toString() !== activeRound._id.toString()
-            ) {
-              continue; // Skip role if it belongs to a different round
-            }
-          }
-
+          // A mentor keeps its teams in every round, also after they move to the final track
           const isTeamMentor =
             team.mentorId &&
             team.mentorId.toString() === req.user._id.toString();
+          const teamTrackIds = [team.trackId, team.originalTrackId]
+            .filter(Boolean)
+            .map((track) => (track._id || track).toString());
           const isTrackMatch =
             roleObj.trackId &&
-            team.trackId &&
-            roleObj.trackId.toString() === team.trackId._id.toString();
+            teamTrackIds.includes(roleObj.trackId.toString());
           if (isTeamMentor || isTrackMatch) {
             isAuthorized = true;
             break;
