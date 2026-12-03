@@ -86,8 +86,9 @@ async function mapUserRoles(roles, user = null) {
       roleName = 'participant';
     }
 
-    // Filter roles by active round of the event
-    if ((roleName === 'mentor' || roleName === 'judge') && roleObj.trackId && roleObj.eventId) {
+    // A judge's role only counts in the round of its track. A mentor keeps the role in every
+    // round: it follows the teams of its track into the final (see Team.originalTrackId).
+    if (roleName === 'judge' && roleObj.trackId && roleObj.eventId) {
       const activeRound = await RoundModel.findOne({ eventId: roleObj.eventId._id || roleObj.eventId, status: 'active' });
       if (activeRound) {
         const track = await TrackModel.findById(roleObj.trackId._id || roleObj.trackId);
