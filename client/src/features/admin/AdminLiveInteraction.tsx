@@ -1,3 +1,4 @@
+import { formatFinalScore } from "../shared/scoreFormat";
 import { useState, useEffect, useRef } from "react";
 import { useOutletContext } from "react-router-dom";
 import axios from "axios";
@@ -164,11 +165,12 @@ export default function AdminLiveInteraction() {
     fetchLiveRankings();
   }, [selectedRoundId]);
 
-  // Rubric follows the selected team's track (track-specific rubric, else the round-wide one)
+  // Rubric follows the selected team from its qualifying track (else its track's, else the round-wide one)
   const selectedTeamTrackId = selectedTeam?.trackId?._id;
+  const selectedTeamId = selectedTeam?._id;
   useEffect(() => {
     if (selectedRoundId) fetchRubric();
-  }, [selectedRoundId, selectedTeamTrackId]);
+  }, [selectedRoundId, selectedTeamTrackId, selectedTeamId]);
 
   // Fetch score override details when selected team or judge changes
   useEffect(() => {
@@ -274,7 +276,7 @@ export default function AdminLiveInteraction() {
       const res = await axios.get(
         `http://localhost:5000/api/rubrics/round/${selectedRoundId}`,
         {
-          params: { trackId: selectedTeamTrackId || undefined },
+          params: { trackId: selectedTeamTrackId || undefined, teamId: selectedTeamId || undefined },
           headers: { Authorization: `Bearer ${token}` },
         },
       );
@@ -722,8 +724,8 @@ export default function AdminLiveInteraction() {
                           <div className="text-right flex items-center gap-4">
                             <div>
                               <span className="text-xs font-mono font-bold text-primary block">
-                                {item.averageScore > 0
-                                  ? `${item.averageScore}đ`
+                                {item.judgeCount > 0
+                                  ? `${formatFinalScore(item)}đ`
                                   : "--"}
                               </span>
                               <span className="text-[9px] text-slate-500 block font-mono">

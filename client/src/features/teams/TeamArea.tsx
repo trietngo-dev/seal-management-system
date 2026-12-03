@@ -1,3 +1,4 @@
+import { formatFinalScore } from "../shared/scoreFormat";
 import { useState, useEffect, useRef } from "react";
 import { useSearchParams } from "react-router-dom";
 import axios from "axios";
@@ -1218,9 +1219,9 @@ export default function TeamArea() {
                 </p>
               </div>
               <div className="space-y-1 rounded-2xl border border-line bg-canvas p-4">
-                <span className="block text-xs font-medium text-ink-muted">Điểm trung bình</span>
+                <span className="block text-xs font-medium text-ink-muted">Điểm cuối</span>
                 <p className="text-2xl font-bold text-emerald-600 tabular-nums">
-                  {team.achievedResult?.score ? `${team.achievedResult.score.toFixed(2)}` : "---"}
+                  {team.achievedResult?.score != null ? formatFinalScore({ finalScore: team.achievedResult.score }, "---") : "---"}
                 </p>
               </div>
             </div>

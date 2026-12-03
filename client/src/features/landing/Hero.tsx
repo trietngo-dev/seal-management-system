@@ -217,7 +217,7 @@ export default function Hero({ user }: HeroProps) {
                 className="w-2 h-2 rounded-full bg-primary shadow-[0_0_6px_rgba(242,112,36,0.5)]"
               />
               <span className="font-mono text-[0.7rem] tracking-[0.22em] font-semibold uppercase text-ink-muted">
-                SEAL HACKATHON 2026
+                SEAL HACKATHON FALL 2026
               </span>
             </div>
           </motion.div>

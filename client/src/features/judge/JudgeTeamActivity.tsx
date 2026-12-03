@@ -94,7 +94,7 @@ export default function JudgeTeamActivity() {
       }
 
       const rubricRes = await axios.get(`http://localhost:5000/api/rubrics/round/${roundId}`, {
-        params: { trackId: team?.trackId?._id || team?.trackId || undefined },
+        params: { trackId: team?.trackId?._id || team?.trackId || undefined, teamId },
         headers: { Authorization: `Bearer ${token}` }
       });
       const rubricId = rubricRes.data?.rubric?._id;

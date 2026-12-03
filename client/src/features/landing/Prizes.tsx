@@ -67,7 +67,8 @@ export default function Prizes() {
     ? activeEvent.prizes
     : defaultPrizeItems;
 
-  const specialPrizesList = activeEvent?.specialPrizes && activeEvent.specialPrizes.length > 0
+  // An empty list means the admin removed every special category: show none, not the defaults
+  const specialPrizesList = Array.isArray(activeEvent?.specialPrizes)
     ? activeEvent.specialPrizes
     : defaultSpecialPrizes;
 

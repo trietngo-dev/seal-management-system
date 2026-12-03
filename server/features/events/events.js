@@ -492,8 +492,11 @@ router.get('/:id', async (req, res) => {
 
     const roundsWithRubricStatus = [];
     for (const r of rounds) {
-      const rubric = await Rubric.findOne({ roundId: r._id });
-      const hasCriteria = rubric ? (rubric.isLocked || (await Criterion.exists({ rubricId: rubric._id })) !== null) : false;
+      // A round may hold several rubrics (round-wide, per track, carried from a qualifying
+      // track); it is configured once any active one is locked or has criteria.
+      const roundRubrics = await Rubric.find({ roundId: r._id, isActive: true }).select('_id isLocked').lean();
+      const hasCriteria = roundRubrics.some((rb) => rb.isLocked)
+        || (roundRubrics.length > 0 && (await Criterion.exists({ rubricId: { $in: roundRubrics.map((rb) => rb._id) } })) !== null);
       roundsWithRubricStatus.push({
         ...sanitizeRoundForAdmin(r),
         hasCriteria

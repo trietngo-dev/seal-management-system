@@ -1,4 +1,4 @@
-import React, { useState, useRef } from "react";
+import React, { useState, useRef, useEffect } from "react";
 import { ListOrdered, ChevronRight, ChevronDown, Award, Lock, Download, Upload, FileSpreadsheet, X, AlertTriangle, CheckCircle, Trash2, Edit2 } from "lucide-react";
 import axios from "axios";
 import * as XLSX from "xlsx";
@@ -194,6 +194,63 @@ export default function RoundsTab({
     console.log(selectedTrack, setSelectedTrack, setRubric, setCriteria, roundDeadline, setRoundDeadline);
   }
 
+  // --- Rubric scopes of the selected round ---
+  // Teams keep the rubric of their qualifying track (the first round's track) in later
+  // rounds, so a later round has one rubric per qualifying track, each edited separately.
+  const roundIdOf = (t: any) => String(t?.roundId?._id || t?.roundId || "");
+  const firstRound = rounds.length > 0
+    ? rounds.reduce((min: any, r: any) => (r.order < min.order ? r : min), rounds[0])
+    : null;
+  const roundTracks = tracks.filter((t: any) => roundIdOf(t) === String(selectedRubricRoundId));
+  const carriedTracks =
+    selectedRound && firstRound && selectedRound.order > firstRound.order
+      ? tracks.filter((t: any) => roundIdOf(t) === String(firstRound._id))
+      : [];
+  const isCarriedScope = carriedTracks.some((t: any) => t._id === selectedRubricTrackId);
+  const selectedCarriedTrack = carriedTracks.find((t: any) => t._id === selectedRubricTrackId);
+
+  // Active rubrics of the selected round with their criteria counts
+  const [roundRubrics, setRoundRubrics] = useState<any[]>([]);
+  const [isCarrying, setIsCarrying] = useState(false);
+  useEffect(() => {
+    if (!selectedRubricRoundId) {
+      setRoundRubrics([]);
+      return;
+    }
+    axios
+      .get("http://localhost:5000/api/rubrics", {
+        params: { roundId: selectedRubricRoundId, isActive: "true" },
+        headers: { Authorization: `Bearer ${localStorage.getItem("token")}` },
+      })
+      .then((res: any) => setRoundRubrics(Array.isArray(res.data) ? res.data : []))
+      .catch(() => setRoundRubrics([]));
+  }, [selectedRubricRoundId, rubric?._id, rubric?.isLocked, criteria.length]);
+
+  const rubricOfScope = (trackId: string) =>
+    roundRubrics.find((r: any) => String(r.trackId?._id || r.trackId || "") === String(trackId || ""));
+  const scopeStatus = (trackId: string, missingText = "chưa có rubric") => {
+    const rb = rubricOfScope(trackId);
+    if (!rb) return missingText;
+    return `${rb.criteriaCount || 0} tiêu chí${rb.isLocked ? " · đã khoá" : ""}`;
+  };
+
+  const handleCarryRubric = async () => {
+    if (!selectedRubricRoundId || !selectedCarriedTrack) return;
+    setIsCarrying(true);
+    try {
+      await axios.post(
+        "http://localhost:5000/api/rubrics/carry",
+        { roundId: selectedRubricRoundId, trackId: selectedCarriedTrack._id },
+        { headers: { Authorization: `Bearer ${localStorage.getItem("token")}` } },
+      );
+      if (fetchRoundsAndRubric) await fetchRoundsAndRubric();
+    } catch (err: any) {
+      alert(err.response?.data?.message || "Không thể sao chép rubric từ vòng trước.");
+    } finally {
+      setIsCarrying(false);
+    }
+  };
+
   // Edit Round modal state
   const [editingRound, setEditingRound] = useState<any | null>(null);
   const [editRoundNameInput, setEditRoundNameInput] = useState("");
@@ -318,17 +375,19 @@ export default function RoundsTab({
   const [importResult, setImportResult] = useState<any>(null);
   const [importError, setImportError] = useState<string>("");
 
-  // Download template
+  // Download the official rubric template (T1–T8, thang 0–10) of the chosen contest track
+  const [templateTrack, setTemplateTrack] = useState<"1" | "2" | "3">("1");
   const handleDownloadTemplate = async () => {
     try {
       const res = await axios.get("http://localhost:5000/api/rubrics/template/download", {
+        params: { track: templateTrack },
         headers: { Authorization: `Bearer ${token}` },
         responseType: "blob",
       });
       const url = window.URL.createObjectURL(new Blob([res.data]));
       const link = document.createElement("a");
       link.href = url;
-      link.setAttribute("download", "Template_Criteria.xlsx");
+      link.setAttribute("download", `Template_Rubric_Track${templateTrack}.xlsx`);
       document.body.appendChild(link);
       link.click();
       link.remove();
@@ -426,8 +485,14 @@ export default function RoundsTab({
         const diemRegex = /^Điểm\s*([\d.]+)$/i;
         const numericRegex = /^([\d.]+)$/;
         const gradingDefs: any[] = [];
+        // Optional "Mô tả tiêu chí" column (from D on) is the criterion description, not a level
+        const descColIdx = headerRow.findIndex((h: any, idx: number) => {
+          const normalized = String(h || "").trim().toLowerCase();
+          return idx >= 3 && (normalized === "mô tả" || normalized === "mô tả tiêu chí");
+        });
 
         for (let col = 3; col < headerRow.length; col++) {
+          if (col === descColIdx) continue;
           const headerVal = String(headerRow[col] || "").trim();
           if (!headerVal) continue;
 
@@ -568,16 +633,37 @@ export default function RoundsTab({
 
   // Upload file to server
   const handleConfirmImport = async () => {
-    if (!importFile || !rubric) return;
+    if (!importFile) return;
+    if (!rubric && (!selectedEvent?._id || !selectedRubricRoundId)) return;
     setImportLoading(true);
     setImportResult(null);
+    let createdRubric = false;
 
     try {
+      // Empty scope: create its rubric first, then fill it with the criteria from the file
+      let targetRubricId = rubric?._id;
+      if (!targetRubricId) {
+        const scopeTrack = tracks.find((t: any) => t._id === selectedRubricTrackId);
+        const defaultName = `Rubric ${selectedRound?.name || ""}${scopeTrack ? ` - ${scopeTrack.name}` : ""}`.trim();
+        const created = await axios.post(
+          "http://localhost:5000/api/rubrics",
+          {
+            eventId: selectedEvent._id,
+            roundId: selectedRubricRoundId,
+            trackId: selectedRubricTrackId || undefined,
+            name: rubricName.trim() || defaultName,
+          },
+          { headers: { Authorization: `Bearer ${token}` } },
+        );
+        targetRubricId = created.data._id;
+        createdRubric = true;
+      }
+
       const formData = new FormData();
       formData.append("file", importFile);
 
       const res = await axios.post(
-        `http://localhost:5000/api/rubrics/${rubric._id}/import-criteria`,
+        `http://localhost:5000/api/rubrics/${targetRubricId}/import-criteria`,
         formData,
         {
           headers: {
@@ -597,7 +683,7 @@ export default function RoundsTab({
       } else {
         // Fallback: fetch criteria directly
         const rubricRes = await axios.get(
-          `http://localhost:5000/api/rubrics/${rubric._id}`,
+          `http://localhost:5000/api/rubrics/${targetRubricId}`,
           { headers: { Authorization: `Bearer ${token}` } }
         );
         setRubric(rubricRes.data.rubric);
@@ -613,6 +699,8 @@ export default function RoundsTab({
         updated: 0,
         deleted: 0,
       });
+      // The rubric was created but the criteria import failed: show it so the import can be retried there
+      if (createdRubric && fetchRoundsAndRubric) await fetchRoundsAndRubric();
     } finally {
       setImportLoading(false);
     }
@@ -625,6 +713,221 @@ export default function RoundsTab({
     setImportError("");
     setImportGradingDefs([]);
   };
+
+  // Track picker + download of the official rubric template (T1–T8, thang 0–10)
+  const renderTemplateDownload = () => (
+    <div className="flex items-center gap-1.5">
+      <select
+        value={templateTrack}
+        onChange={(e) => setTemplateTrack(e.target.value as "1" | "2" | "3")}
+        title="Chọn track của template rubric"
+        className="bg-slate-900 border border-slate-700 text-slate-300 text-[12px] font-bold px-2 py-1.5 rounded-lg cursor-pointer"
+      >
+        <option value="1">Track 1 – Social Intelligence</option>
+        <option value="2">Track 2 – AI Response Engine</option>
+        <option value="3">Track 3 – Smart Automation</option>
+      </select>
+      <button
+        type="button"
+        onClick={handleDownloadTemplate}
+        className="flex items-center gap-1.5 bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-300 text-[12px] font-bold px-3 py-1.5 rounded-lg cursor-pointer transition-all btn-import-export"
+      >
+        <Download size={16} />
+        Tải Template Excel
+      </button>
+    </div>
+  );
+
+  // Excel import error / preview / result, shown both for an existing rubric and for an
+  // empty scope (where confirming the import creates the rubric first).
+  const renderImportFeedback = () => (
+    <>
+      {/* Import Error */}
+      {importError && (
+        <div className="bg-rose-500/10 border border-rose-500/30 rounded-xl p-3 flex items-start gap-2">
+          <AlertTriangle size={14} className="text-rose-400 mt-0.5 shrink-0" />
+          <p className="text-[10px] text-rose-400">{importError}</p>
+          <button onClick={handleCancelImport} className="ml-auto text-rose-400 hover:text-rose-300 cursor-pointer">
+            <X size={12} />
+          </button>
+        </div>
+      )}
+
+      {importPreview && importPreview.length > 0 && (() => {
+        const hasIssues = importPreview.some((item: any) => item.issues && item.issues.length > 0);
+        const currentSum = criteria.reduce((s: number, c: any) => s + (c.weight || 0), 0);
+        const newSum = importPreview
+          .filter((item: any) => item.action !== "delete" && item.issues.length === 0)
+          .reduce((s: number, item: any) => s + (Number(item.weight) || 0), 0);
+        const totalAfter = newSum;
+        const exceeds = totalAfter > (rubric?.totalWeight || 100);
+
+        return (
+          <div className="bg-slate-950/80 border border-cyan-500/20 rounded-xl p-4 space-y-3">
+            <div className="flex items-center justify-between">
+              <p className="text-xs font-bold text-cyan-400 flex items-center gap-1.5">
+                <FileSpreadsheet size={14} />
+                Preview Import ({importPreview.length} tiêu chí)
+              </p>
+              <button
+                onClick={handleCancelImport}
+                className="text-slate-400 hover:text-white cursor-pointer"
+              >
+                <X size={14} />
+              </button>
+            </div>
+
+            {/* Grading level defs summary */}
+            {importGradingDefs.length > 0 && (
+              <div className="flex flex-wrap gap-1">
+                <span className="text-[9px] text-slate-500 mr-1">Mức chấm:</span>
+                {importGradingDefs.map((def: any, i: number) => (
+                  <span key={i} className="bg-slate-900 border border-slate-800 text-[8px] px-1.5 py-0.5 rounded-sm text-cyan-300 font-mono">
+                    {def.label} ({def.minScore}-{def.maxScore})
+                  </span>
+                ))}
+              </div>
+            )}
+
+            {/* Preview table */}
+            <div className="max-h-[250px] overflow-y-auto">
+              <table className="w-full text-[10px]">
+                <thead>
+                  <tr className="text-left text-slate-500 border-b border-slate-800">
+                    <th className="pb-1 pr-2">#</th>
+                    <th className="pb-1 pr-2">Mã</th>
+                    <th className="pb-1 pr-2">Tên tiêu chí</th>
+                    <th className="pb-1 pr-2">Trọng số</th>
+                    <th className="pb-1">Trạng thái</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {importPreview.map((item: any, idx: number) => {
+                    const isDelete = item.action === "delete";
+                    const isCreate = item.action === "create";
+                    return (
+                      <tr
+                        key={idx}
+                        className={`border-b border-slate-900/60 ${item.issues.length > 0
+                          ? "bg-rose-500/5"
+                          : isDelete
+                            ? "bg-rose-500/10 opacity-75"
+                            : isCreate
+                              ? "bg-emerald-500/5"
+                              : "bg-amber-500/5"
+                          }`}
+                      >
+                        <td className="py-1.5 pr-2 text-slate-500">{item.rowNum}</td>
+                        <td className={`py-1.5 pr-2 font-bold font-mono ${isDelete ? "text-rose-450 line-through" : "text-slate-200"
+                          }`}>{item.code || "—"}</td>
+                        <td className={`py-1.5 pr-2 ${isDelete ? "text-rose-450 line-through" : "text-slate-300"
+                          }`}>{item.name || "—"}</td>
+                        <td className={`py-1.5 pr-2 font-mono ${isDelete ? "text-rose-450 line-through" : "text-cyan-400"
+                          }`}>{item.weight}%</td>
+                        <td className="py-1.5">
+                          {item.issues.length > 0 ? (
+                            <span className="text-[9px] bg-rose-500/10 text-rose-400 border border-rose-500/20 px-1.5 py-0.5 rounded-sm">
+                              {item.issues.join(", ")}
+                            </span>
+                          ) : isDelete ? (
+                            <span className="text-[9px] bg-rose-500/20 text-rose-400 border border-rose-500/30 px-1.5 py-0.5 rounded-sm font-bold">
+                              XÓA
+                            </span>
+                          ) : isCreate ? (
+                            <span className="text-[9px] bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 px-1.5 py-0.5 rounded-sm font-bold">
+                              THÊM MỚI
+                            </span>
+                          ) : (
+                            <span className="text-[9px] bg-amber-500/10 text-amber-400 border border-amber-500/20 px-1.5 py-0.5 rounded-sm font-bold">
+                              CẬP NHẬT
+                            </span>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+
+            {/* Weight summary */}
+            <div className={`text-[10px] font-mono p-2 rounded-lg border ${exceeds
+              ? "bg-rose-500/10 border-rose-500/20 text-rose-450"
+              : "bg-slate-900/60 border-slate-800 text-slate-400"
+              }`}>
+              Trọng số hiện tại: {currentSum}% | Trọng số sau đồng bộ: <strong className={exceeds ? "text-rose-300" : "text-emerald-400"}>{totalAfter}%</strong> / {rubric?.totalWeight || 100}%
+              {exceeds && "Vượt quá giới hạn!"}
+              {hasIssues && "Có lỗi trong dữ liệu!"}
+            </div>
+
+            {/* Action buttons */}
+            <div className="flex gap-2">
+              <button
+                type="button"
+                onClick={handleConfirmImport}
+                disabled={importLoading || exceeds || hasIssues}
+                className="flex-1 bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold py-2 rounded-lg cursor-pointer flex items-center justify-center gap-1.5 transition-all disabled:opacity-50 disabled:cursor-not-allowed"
+              >
+                <CheckCircle size={12} />
+                {importLoading ? "Đang import..." : "Xác nhận Import"}
+              </button>
+              <button
+                type="button"
+                onClick={handleCancelImport}
+                className="bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs py-2 px-4 rounded-lg cursor-pointer transition-all"
+              >
+                Hủy
+              </button>
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* Import Result */}
+      {importResult && (
+        <div className={`rounded-xl p-3 space-y-2 border ${(importResult.imported > 0 || importResult.updated > 0 || importResult.deleted > 0)
+          ? "bg-emerald-500/10 border-emerald-500/20"
+          : "bg-rose-500/10 border-rose-500/20"
+          }`}>
+          <div className="flex items-center justify-between">
+            <p className={`text-[11px] font-bold ${(importResult.imported > 0 || importResult.updated > 0 || importResult.deleted > 0) ? "text-emerald-400" : "text-rose-400"
+              }`}>
+              {importResult.message}
+            </p>
+            <button
+              onClick={() => setImportResult(null)}
+              className="text-slate-400 hover:text-white cursor-pointer"
+            >
+              <X size={12} />
+            </button>
+          </div>
+          {(importResult.imported > 0 || importResult.updated > 0 || importResult.deleted > 0) && (
+            <p className="text-[10px] text-emerald-300">
+              Đồng bộ thành công:
+              {importResult.imported > 0 && ` +Thêm: ${importResult.imported}`}
+              {importResult.updated > 0 && ` ~Sửa: ${importResult.updated}`}
+              {importResult.deleted > 0 && ` -Xóa: ${importResult.deleted}`}
+              {importResult.errorCount > 0 && ` | ❌ Lỗi: ${importResult.errorCount}`}
+            </p>
+          )}
+          {importResult.errors?.length > 0 && (
+            <div className="text-[9px] text-rose-400 space-y-0.5">
+              {importResult.errors.map((err: string, i: number) => (
+                <p key={i}>• {err}</p>
+              ))}
+            </div>
+          )}
+          {importResult.skippedDetails?.length > 0 && (
+            <div className="text-[9px] text-amber-400 space-y-0.5">
+              {importResult.skippedDetails.map((s: string, i: number) => (
+                <p key={i}>• {s}</p>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+    </>
+  );
 
   return (
     <div className="grid grid-cols-1 lg:grid-cols-3 gap-8">
@@ -790,7 +1093,9 @@ export default function RoundsTab({
                     onChange={(val) => setSelectedSourceRubricId(val)}
                     options={existingRubrics.map((r: any) => ({
                       value: r._id,
-                      label: `${r.name} (${r.eventId?.name || "Sự kiện cũ"})`,
+                      label: `${r.name} (${[r.eventId?.name || "Sự kiện cũ", r.roundId?.name, r.trackId?.name]
+                        .filter(Boolean)
+                        .join(" · ")})`,
                     }))}
                     placeholder="-- Chọn Rubric cũ --"
                     className="w-full text-[10px]"
@@ -833,31 +1138,69 @@ export default function RoundsTab({
           />
         </div>
 
-        {/* Rubric scope: one round-wide rubric, or a separate rubric per track */}
+        {/* Rubric scope: carried from a qualifying track, per track of this round, or round-wide */}
         {selectedRubricRoundId && (() => {
-          const roundTracks = tracks.filter(
-            (t: any) => String(t.roundId?._id || t.roundId) === String(selectedRubricRoundId),
-          );
-          if (roundTracks.length === 0) return null;
+          if (roundTracks.length === 0 && carriedTracks.length === 0) return null;
+          const hasCarried = carriedTracks.length > 0;
+          const scopeTracks = [...carriedTracks, ...roundTracks];
           return (
             <div>
               <label className="block text-[10px] font-bold uppercase tracking-wider text-slate-400 mb-1.5 font-mono">
                 Phạm vi Rubric
               </label>
               <CustomSelect
-                value={roundTracks.some((t: any) => t._id === selectedRubricTrackId) ? selectedRubricTrackId : ""}
+                value={scopeTracks.some((t: any) => t._id === selectedRubricTrackId) ? selectedRubricTrackId : ""}
                 onChange={(val) => setSelectedRubricTrackId(val)}
                 options={[
-                  { value: "", label: "Chung cho cả vòng (áp dụng cho track chưa có rubric riêng)" },
-                  ...roundTracks.map((t: any) => ({ value: t._id, label: `Riêng cho track: ${t.name}` })),
+                  ...carriedTracks.map((t: any) => ({
+                    value: t._id,
+                    label: `Mang theo từ bảng: ${t.name} — ${scopeStatus(t._id, "chưa có, tự sao chép khi chốt vòng")}`,
+                  })),
+                  ...roundTracks.map((t: any) => ({
+                    value: t._id,
+                    label: `Riêng cho track: ${t.name}${hasCarried ? " (dự phòng)" : ""} — ${scopeStatus(t._id)}`,
+                  })),
+                  {
+                    value: "",
+                    label: hasCarried
+                      ? `Chung cho cả vòng (dự phòng cho đội không có rubric mang theo) — ${scopeStatus("")}`
+                      : `Chung cho cả vòng (áp dụng cho track chưa có rubric riêng) — ${scopeStatus("")}`,
+                  },
                 ]}
                 className="w-full font-mono"
               />
+              {hasCarried && (
+                <p className="text-[10px] text-slate-500 mt-1.5 font-sans">
+                  Mỗi đội được chấm bằng rubric mang theo từ bảng vòng loại của mình. Rubric ở vòng này là bản riêng:
+                  sửa ở đây không ảnh hưởng vòng loại.
+                </p>
+              )}
             </div>
           );
         })()}
 
         {(() => {
+          // Later round with carried rubrics: report each qualifying track's rubric instead of
+          // judging the round by whichever scope is selected.
+          if (carriedTracks.length > 0) {
+            const emptyCarried = carriedTracks.filter((t: any) => {
+              const rb = rubricOfScope(t._id);
+              return rb && !rb.isLocked && (rb.criteriaCount || 0) === 0;
+            });
+            if (emptyCarried.length === 0) return null;
+            return (
+              <div className="flex items-start gap-2.5 bg-amber-500/10 border border-amber-500/25 p-3.5 rounded-xl text-xs text-amber-300 font-sans">
+                <AlertTriangle size={16} className="text-amber-400 shrink-0 mt-0.5" />
+                <div>
+                  <p className="font-bold">Rubric mang theo chưa có tiêu chí</p>
+                  <p className="text-[11px] text-amber-450/80 mt-0.5">
+                    Bảng: {emptyCarried.map((t: any) => t.name).join(", ")}. Thêm tiêu chí hoặc import từ Excel trước khi chấm.
+                  </p>
+                </div>
+              </div>
+            );
+          }
+
           const currentSelectedRound = rounds.find((r: any) => r._id === selectedRubricRoundId);
           const isSelectedRoundFinal = currentSelectedRound &&
             (currentSelectedRound.name.includes("Chung Kết") ||
@@ -963,6 +1306,11 @@ export default function RoundsTab({
                 <div className="bg-slate-900/60 p-4 rounded-xl border border-slate-800 text-xs flex justify-between items-center">
                   <div>
                     <p className="font-bold text-cyan-400">{rubric.name}</p>
+                    {rubric.carriedFromRubricId && (
+                      <p className="text-[10px] text-slate-400 mt-0.5">
+                        Sao chép từ rubric vòng trước — chỉnh sửa ở đây chỉ áp dụng cho vòng này.
+                      </p>
+                    )}
                     {rubric.description && (
                       <p className="text-[10px] text-slate-400 mt-0.5">
                         {rubric.description}
@@ -1209,14 +1557,7 @@ export default function RoundsTab({
                       Thêm tiêu chí qua file excel:
                     </span>
                     <div className="flex flex-wrap items-center gap-2">
-                      <button
-                        type="button"
-                        onClick={handleDownloadTemplate}
-                        className="flex items-center gap-1.5 bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-300 text-[12px] font-bold px-3 py-1.5 rounded-lg cursor-pointer transition-all btn-import-export"
-                      >
-                        <Download size={16} />
-                        Tải Template Excel
-                      </button>
+                      {renderTemplateDownload()}
                       <button
                         type="button"
                         onClick={handleExportCriteria}
@@ -1246,190 +1587,7 @@ export default function RoundsTab({
                   </div>
                 )}
 
-                {/* Import Error */}
-                {importError && (
-                  <div className="bg-rose-500/10 border border-rose-500/30 rounded-xl p-3 flex items-start gap-2">
-                    <AlertTriangle size={14} className="text-rose-400 mt-0.5 shrink-0" />
-                    <p className="text-[10px] text-rose-400">{importError}</p>
-                    <button onClick={handleCancelImport} className="ml-auto text-rose-400 hover:text-rose-300 cursor-pointer">
-                      <X size={12} />
-                    </button>
-                  </div>
-                )}
-
-                {importPreview && importPreview.length > 0 && (() => {
-                  const hasIssues = importPreview.some((item: any) => item.issues && item.issues.length > 0);
-                  const currentSum = criteria.reduce((s: number, c: any) => s + (c.weight || 0), 0);
-                  const newSum = importPreview
-                    .filter((item: any) => item.action !== "delete" && item.issues.length === 0)
-                    .reduce((s: number, item: any) => s + (Number(item.weight) || 0), 0);
-                  const totalAfter = newSum;
-                  const exceeds = totalAfter > (rubric?.totalWeight || 100);
-
-                  return (
-                    <div className="bg-slate-950/80 border border-cyan-500/20 rounded-xl p-4 space-y-3">
-                      <div className="flex items-center justify-between">
-                        <p className="text-xs font-bold text-cyan-400 flex items-center gap-1.5">
-                          <FileSpreadsheet size={14} />
-                          Preview Import ({importPreview.length} tiêu chí)
-                        </p>
-                        <button
-                          onClick={handleCancelImport}
-                          className="text-slate-400 hover:text-white cursor-pointer"
-                        >
-                          <X size={14} />
-                        </button>
-                      </div>
-
-                      {/* Grading level defs summary */}
-                      {importGradingDefs.length > 0 && (
-                        <div className="flex flex-wrap gap-1">
-                          <span className="text-[9px] text-slate-500 mr-1">Mức chấm:</span>
-                          {importGradingDefs.map((def: any, i: number) => (
-                            <span key={i} className="bg-slate-900 border border-slate-800 text-[8px] px-1.5 py-0.5 rounded-sm text-cyan-300 font-mono">
-                              {def.label} ({def.minScore}-{def.maxScore})
-                            </span>
-                          ))}
-                        </div>
-                      )}
-
-                      {/* Preview table */}
-                      <div className="max-h-[250px] overflow-y-auto">
-                        <table className="w-full text-[10px]">
-                          <thead>
-                            <tr className="text-left text-slate-500 border-b border-slate-800">
-                              <th className="pb-1 pr-2">#</th>
-                              <th className="pb-1 pr-2">Mã</th>
-                              <th className="pb-1 pr-2">Tên tiêu chí</th>
-                              <th className="pb-1 pr-2">Trọng số</th>
-                              <th className="pb-1">Trạng thái</th>
-                            </tr>
-                          </thead>
-                          <tbody>
-                            {importPreview.map((item: any, idx: number) => {
-                              const isDelete = item.action === "delete";
-                              const isCreate = item.action === "create";
-                              return (
-                                <tr
-                                  key={idx}
-                                  className={`border-b border-slate-900/60 ${item.issues.length > 0
-                                    ? "bg-rose-500/5"
-                                    : isDelete
-                                      ? "bg-rose-500/10 opacity-75"
-                                      : isCreate
-                                        ? "bg-emerald-500/5"
-                                        : "bg-amber-500/5"
-                                    }`}
-                                >
-                                  <td className="py-1.5 pr-2 text-slate-500">{item.rowNum}</td>
-                                  <td className={`py-1.5 pr-2 font-bold font-mono ${isDelete ? "text-rose-450 line-through" : "text-slate-200"
-                                    }`}>{item.code || "—"}</td>
-                                  <td className={`py-1.5 pr-2 ${isDelete ? "text-rose-450 line-through" : "text-slate-300"
-                                    }`}>{item.name || "—"}</td>
-                                  <td className={`py-1.5 pr-2 font-mono ${isDelete ? "text-rose-450 line-through" : "text-cyan-400"
-                                    }`}>{item.weight}%</td>
-                                  <td className="py-1.5">
-                                    {item.issues.length > 0 ? (
-                                      <span className="text-[9px] bg-rose-500/10 text-rose-400 border border-rose-500/20 px-1.5 py-0.5 rounded-sm">
-                                        {item.issues.join(", ")}
-                                      </span>
-                                    ) : isDelete ? (
-                                      <span className="text-[9px] bg-rose-500/20 text-rose-400 border border-rose-500/30 px-1.5 py-0.5 rounded-sm font-bold">
-                                        XÓA
-                                      </span>
-                                    ) : isCreate ? (
-                                      <span className="text-[9px] bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 px-1.5 py-0.5 rounded-sm font-bold">
-                                        THÊM MỚI
-                                      </span>
-                                    ) : (
-                                      <span className="text-[9px] bg-amber-500/10 text-amber-400 border border-amber-500/20 px-1.5 py-0.5 rounded-sm font-bold">
-                                        CẬP NHẬT
-                                      </span>
-                                    )}
-                                  </td>
-                                </tr>
-                              );
-                            })}
-                          </tbody>
-                        </table>
-                      </div>
-
-                      {/* Weight summary */}
-                      <div className={`text-[10px] font-mono p-2 rounded-lg border ${exceeds
-                        ? "bg-rose-500/10 border-rose-500/20 text-rose-450"
-                        : "bg-slate-900/60 border-slate-800 text-slate-400"
-                        }`}>
-                        Trọng số hiện tại: {currentSum}% | Trọng số sau đồng bộ: <strong className={exceeds ? "text-rose-300" : "text-emerald-400"}>{totalAfter}%</strong> / {rubric?.totalWeight || 100}%
-                        {exceeds && "Vượt quá giới hạn!"}
-                        {hasIssues && "Có lỗi trong dữ liệu!"}
-                      </div>
-
-                      {/* Action buttons */}
-                      <div className="flex gap-2">
-                        <button
-                          type="button"
-                          onClick={handleConfirmImport}
-                          disabled={importLoading || exceeds || hasIssues}
-                          className="flex-1 bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold py-2 rounded-lg cursor-pointer flex items-center justify-center gap-1.5 transition-all disabled:opacity-50 disabled:cursor-not-allowed"
-                        >
-                          <CheckCircle size={12} />
-                          {importLoading ? "Đang import..." : "Xác nhận Import"}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={handleCancelImport}
-                          className="bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs py-2 px-4 rounded-lg cursor-pointer transition-all"
-                        >
-                          Hủy
-                        </button>
-                      </div>
-                    </div>
-                  );
-                })()}
-
-                {/* Import Result */}
-                {importResult && (
-                  <div className={`rounded-xl p-3 space-y-2 border ${(importResult.imported > 0 || importResult.updated > 0 || importResult.deleted > 0)
-                    ? "bg-emerald-500/10 border-emerald-500/20"
-                    : "bg-rose-500/10 border-rose-500/20"
-                    }`}>
-                    <div className="flex items-center justify-between">
-                      <p className={`text-[11px] font-bold ${(importResult.imported > 0 || importResult.updated > 0 || importResult.deleted > 0) ? "text-emerald-400" : "text-rose-400"
-                        }`}>
-                        {importResult.message}
-                      </p>
-                      <button
-                        onClick={() => setImportResult(null)}
-                        className="text-slate-400 hover:text-white cursor-pointer"
-                      >
-                        <X size={12} />
-                      </button>
-                    </div>
-                    {(importResult.imported > 0 || importResult.updated > 0 || importResult.deleted > 0) && (
-                      <p className="text-[10px] text-emerald-300">
-                        Đồng bộ thành công:
-                        {importResult.imported > 0 && ` +Thêm: ${importResult.imported}`}
-                        {importResult.updated > 0 && ` ~Sửa: ${importResult.updated}`}
-                        {importResult.deleted > 0 && ` -Xóa: ${importResult.deleted}`}
-                        {importResult.errorCount > 0 && ` | ❌ Lỗi: ${importResult.errorCount}`}
-                      </p>
-                    )}
-                    {importResult.errors?.length > 0 && (
-                      <div className="text-[9px] text-rose-400 space-y-0.5">
-                        {importResult.errors.map((err: string, i: number) => (
-                          <p key={i}>• {err}</p>
-                        ))}
-                      </div>
-                    )}
-                    {importResult.skippedDetails?.length > 0 && (
-                      <div className="text-[9px] text-amber-400 space-y-0.5">
-                        {importResult.skippedDetails.map((s: string, i: number) => (
-                          <p key={i}>• {s}</p>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-                )}
+                {renderImportFeedback()}
 
                 {/* Add/Edit Criterion Form */}
                 {!rubric.isLocked && !readOnly && (
@@ -1654,9 +1812,32 @@ export default function RoundsTab({
             )
           ) : (
             <div className="space-y-6">
+              {isCarriedScope && selectedCarriedTrack && (
+                <div className="bg-slate-900/40 p-4 rounded-xl border border-slate-800 space-y-3 font-mono">
+                  <p className="text-xs text-slate-300">
+                    Bảng <span className="font-bold text-cyan-400">{selectedCarriedTrack.name}</span> chưa có rubric ở vòng này.
+                  </p>
+                  <p className="text-[10px] text-slate-400 font-sans">
+                    Khi chốt vòng, rubric vòng trước của bảng này sẽ tự được sao chép sang. Sao chép ngay nếu muốn chỉnh sửa
+                    trước; bản sao là rubric riêng của vòng này và chốt vòng sẽ không ghi đè nó.
+                  </p>
+                  {!readOnly && (
+                    <button
+                      type="button"
+                      onClick={handleCarryRubric}
+                      disabled={isCarrying}
+                      className="w-full bg-cyan-500 hover:bg-cyan-500 disabled:opacity-60 text-white text-xs font-semibold py-2 rounded-lg cursor-pointer"
+                    >
+                      {isCarrying ? "Đang sao chép..." : "Sao chép rubric từ vòng trước"}
+                    </button>
+                  )}
+                </div>
+              )}
               <form onSubmit={handleCreateRubric} className="space-y-3 font-mono">
                 <p className="text-xs text-slate-400">
-                  Chưa khởi tạo Rubric cho Vòng Đấu này.
+                  {isCarriedScope
+                    ? "Hoặc tạo rubric mới hoàn toàn cho bảng này ở vòng này."
+                    : "Chưa khởi tạo Rubric cho Vòng Đấu này."}
                 </p>
                 <div>
                   <label className="block text-[10px] font-bold uppercase tracking-wider text-slate-400 mb-1">
@@ -1683,6 +1864,38 @@ export default function RoundsTab({
                 <div className="grow border-t border-slate-800"></div>
                 <span className="shrink mx-4 text-[9px] text-slate-550 uppercase tracking-widest font-bold font-mono">HOẶC NHẬP TỪ FILE</span>
                 <div className="grow border-t border-slate-800"></div>
+              </div>
+
+              {/* Excel: confirming the import creates this scope's rubric, then adds the criteria */}
+              <div className="bg-slate-900/40 p-4 rounded-xl border border-slate-800 space-y-3 font-mono">
+                <label className="block text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                  Nhập tiêu chí từ file Excel
+                </label>
+                <div className="flex flex-wrap items-center gap-2">
+                  {renderTemplateDownload()}
+                  {!readOnly && (
+                    <button
+                      type="button"
+                      onClick={() => fileInputRef.current?.click()}
+                      className="flex items-center gap-1.5 bg-emerald-600/20 hover:bg-emerald-600/30 border border-emerald-500/30 text-emerald-400 text-[12px] font-bold px-3 py-1.5 rounded-lg cursor-pointer transition-all btn-import-export"
+                    >
+                      <Upload size={16} />
+                      Import từ Excel
+                    </button>
+                  )}
+                  <input
+                    ref={fileInputRef}
+                    type="file"
+                    accept=".xlsx,.xls"
+                    onChange={handleFileSelect}
+                    className="hidden"
+                  />
+                </div>
+                <p className="text-[9px] text-slate-500">
+                  * Xác nhận import sẽ tạo rubric cho phạm vi đang chọn (dùng "Tên Rubric mới" nếu đã nhập) rồi thêm các
+                  tiêu chí trong file.
+                </p>
+                {renderImportFeedback()}
               </div>
 
               <div className="bg-slate-900/40 p-4 rounded-xl border border-slate-800 space-y-3 font-mono">

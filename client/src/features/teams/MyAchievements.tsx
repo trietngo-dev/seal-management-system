@@ -1,3 +1,4 @@
+import { formatFinalScore } from "../shared/scoreFormat";
 import { useState, useEffect } from "react";
 import { useNavigate } from "react-router-dom";
 import axios from "axios";
@@ -236,9 +237,9 @@ export default function MyAchievements() {
 
                                 <div className="flex justify-between items-center border-t border-slate-200 pt-3">
                                   <div>
-                                    <span className="text-[9px] text-slate-400 block uppercase font-mono">ĐIỂM TRUNG BÌNH</span>
+                                    <span className="text-[9px] text-slate-400 block uppercase font-mono">ĐIỂM CUỐI</span>
                                     <span className="text-sm font-extrabold text-primary font-mono-tech">
-                                      {ach.averageScore != null ? ach.averageScore.toFixed(2) : "—"}
+                                      {formatFinalScore(ach)}
                                     </span>
                                   </div>
 
