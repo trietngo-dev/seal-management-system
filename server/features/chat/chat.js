@@ -278,7 +278,7 @@ router.post('/rooms/team', authenticateToken, async (req, res) => {
 
     // Xác thực người dùng là mentor của bảng đấu của đội thi này
     const EventRole = mongoose.model('EventRole');
-    const { mentorTrackIdsOf, homeTrackIdOf } = require('./chatRoomService');
+    const { mentorTrackIdsOf, homeTrackIdOf } = require('../teams/teamAccess');
     const isMentor = await EventRole.findOne({
       userId,
       eventId: team.eventId,
