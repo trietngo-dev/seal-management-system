@@ -1004,7 +1004,7 @@ export default function MentorChat({ roles = [], isSystemAdmin = false }: Mentor
                       placeholder="Tìm phòng chat..."
                       value={searchQuery}
                       onChange={e => setSearchQuery(e.target.value)}
-                      className="flex-1 bg-transparent text-xs text-slate-700 focus:outline-hidden placeholder:text-slate-400"
+                      className="flex-1 bg-transparent! border-0! shadow-none! text-xs text-slate-700! focus:outline-hidden focus:bg-transparent! focus:shadow-none! placeholder:text-slate-400"
                     />
                   </div>
                 )}

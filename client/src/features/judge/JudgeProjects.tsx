@@ -248,7 +248,7 @@ export default function JudgeProjects() {
               placeholder="Tìm kiếm dự án, đội..."
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              className="bg-slate-50 border border-slate-200 rounded-full text-xs pl-9 pr-4 py-2 w-full text-slate-800 placeholder-slate-400 focus:outline-hidden focus:ring-2 focus:ring-[#F27024]/30 focus:border-primary focus:bg-white shadow-inner"
+              className="bg-white! border! border-slate-200! rounded-full text-xs pl-9 pr-4 py-2 w-full text-slate-800! placeholder-slate-400 focus:outline-hidden focus:ring-2! focus:ring-primary/30 focus:border-primary! focus:bg-white!"
             />
           </div>
 
