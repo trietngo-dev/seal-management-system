@@ -13,7 +13,7 @@ const aiService = require('./aiService');
 const { parseAiResult } = require('./aiService');
 const { authenticateToken } = require('../auth/authMiddleware');
 const { projectAnalysisForMentor } = require('./mentorAiProjection');
-const { loadTeamForUser } = require('../teams/teamAccess');
+const { loadTeamForUser, mentorTrackIdsOf } = require('../teams/teamAccess');
 
 function escapeRegex(value) {
   return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -89,16 +89,17 @@ router.get('/mentor/team/:teamId', authenticateToken, async (req, res) => {
     if (!mongoose.Types.ObjectId.isValid(req.params.teamId)) {
       return res.status(400).json({ message: 'teamId không hợp lệ.' });
     }
-    const team = await Team.findById(req.params.teamId).select('eventId trackId name').lean();
+    const team = await Team.findById(req.params.teamId).select('eventId trackId originalTrackId name').lean();
     if (!team) return res.status(404).json({ message: 'Không tìm thấy đội thi.' });
 
     if (!req.user.isSystemAdmin) {
       if (!team.trackId) return res.status(409).json({ message: 'Đội thi chưa được phân vào bảng đấu.' });
       const EventRole = mongoose.model('EventRole');
+      // Mentors of the team's qualifying track keep access after it moves to the final
       const mentorRole = await EventRole.exists({
         userId: req.user._id,
         eventId: team.eventId,
-        trackId: team.trackId,
+        trackId: { $in: mentorTrackIdsOf(team) },
         role: 'mentor',
         status: 'active'
       });

@@ -99,7 +99,24 @@ async function findJudgeRoleForRound(userId, eventId, roundId) {
     || null;
 }
 
+/**
+ * Tracks whose mentors look after a team: its current track and, once promoted to a later
+ * round, the qualifying track it came from (originalTrackId). Mentors keep their teams in every round.
+ */
+function mentorTrackIdsOf(team) {
+  return [team.trackId, team.originalTrackId]
+    .filter(Boolean)
+    .map((track) => track._id || track);
+}
+
+/** A team's home track: the qualifying track, even after the team moved to the final. */
+function homeTrackIdOf(team) {
+  return team.originalTrackId || team.trackId;
+}
+
 module.exports = {
+  mentorTrackIdsOf,
+  homeTrackIdOf,
   getTeamAccess,
   loadTeamForUser,
   isEventStaff,
