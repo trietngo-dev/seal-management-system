@@ -1,3 +1,4 @@
+import { formatTrackScore } from "../shared/scoreFormat";
 import { useState, useEffect, useRef } from "react";
 import { useNavigate } from "react-router-dom";
 import axiosInstance from "axios";
@@ -365,7 +366,7 @@ export default function JudgeProjects() {
                       <td className="px-6 py-5 whitespace-nowrap">
                         {isGraded ? (
                           <span className="text-primary font-bold text-sm bg-primary/5 border border-primary/20 px-2.5 py-1 rounded-lg">
-                            {scoreObj?.totalWeightedScore !== undefined ? scoreObj.totalWeightedScore : '0'}/{rubric ? rubric.maxCriterionScore : 10}đ
+                            {formatTrackScore(scoreObj?.totalWeightedScore, '0')}/{rubric ? rubric.maxCriterionScore : 10}đ
                           </span>
                         ) : (
                           <span className="text-slate-400 italic text-sm">

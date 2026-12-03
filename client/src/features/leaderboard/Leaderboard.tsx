@@ -1,3 +1,4 @@
+import { compareStandings, formatFinalScore } from "../shared/scoreFormat";
 import { useState, useEffect, useCallback } from "react";
 import { useSearchParams } from "react-router-dom";
 import axios from "axios";
@@ -187,17 +188,13 @@ export default function Leaderboard({
 
   const assignRanksWithTies = (list: any[]) => {
     if (!list || list.length === 0) return [];
-    const sortedList = [...list].sort(
-      (a, b) => (b.averageScore ?? 0) - (a.averageScore ?? 0),
-    );
+    // Official order: final score ROUND(…, 1), then the unrounded average (same as the server)
+    const sortedList = [...list].sort(compareStandings);
     let currentRank = 1;
     return sortedList.map((item, idx) => {
       if (idx > 0) {
         const prevItem = sortedList[idx - 1];
-        const scoreDiff = Math.abs(
-          (item.averageScore ?? 0) - (prevItem.averageScore ?? 0),
-        );
-        if (scoreDiff > 0.0001) {
+        if (compareStandings(prevItem, item) !== 0) {
           currentRank = idx + 1;
         }
       }
@@ -747,9 +744,7 @@ export default function Leaderboard({
                             {row.teamId?.name}
                           </td>
                           <td className="py-4 px-4 text-center font-black text-cyan-400 text-sm font-mono-tech">
-                            {row.averageScore != null
-                              ? row.averageScore.toFixed(2)
-                              : "—"}
+                            {formatFinalScore(row)}
                           </td>
                           <td className="py-4 px-4">
                             {teamAward ? (
@@ -910,9 +905,7 @@ export default function Leaderboard({
                                   {row.teamId?.name}
                                 </td>
                                 <td className="py-4 px-4 text-center font-black text-cyan-400 text-sm font-mono-tech">
-                                  {row.averageScore != null
-                                    ? row.averageScore.toFixed(2)
-                                    : "—"}
+                                  {formatFinalScore(row)}
                                 </td>
                                 <td className="py-4 px-4 text-center">
                                   {selectedRound?.status !==
@@ -963,6 +956,7 @@ export default function Leaderboard({
             rank: selectedTeamForDrawer.rank,
             displayRank: selectedTeamForDrawer.displayRank,
             averageScore: selectedTeamForDrawer.averageScore,
+            finalScore: selectedTeamForDrawer.finalScore,
             trackName: selectedTeamForDrawer.trackName,
             isAdvanced: selectedTeamForDrawer.isAdvanced,
             judgeCount: selectedTeamForDrawer.judgeCount,

@@ -3,6 +3,7 @@ const mongoose = require('mongoose');
 const githubService = require('../github-ai/githubService');
 const aiService = require('../github-ai/aiService');
 const githubAiQueue = require('../github-ai/githubAiQueue');
+const { findRubricForTeam } = require('../grading/rubricResolver');
 
 // Retrieve models dynamically to avoid import circular issues
 const GithubRepository = mongoose.model('GithubRepository');
@@ -610,7 +611,6 @@ ${aiResult.assessment?.improvement_areas || 'Không có thông tin.'}
 
             // Fetch team's current round active rubric criteria if available
             const Team = mongoose.model('Team');
-            const Rubric = mongoose.model('Rubric');
             const Criterion = mongoose.model('Criterion');
             const teamDoc = await Team.findById(repo.teamId);
             let roundId = teamDoc?.currentRoundId;
@@ -618,7 +618,7 @@ ${aiResult.assessment?.improvement_areas || 'Không có thông tin.'}
             let rubricId = null;
 
             if (roundId) {
-              const activeRubric = await Rubric.findOne({ roundId, isActive: true });
+              const activeRubric = await findRubricForTeam(roundId, teamDoc);
               if (activeRubric) {
                 rubricId = activeRubric._id;
                 criteria = await Criterion.find({ rubricId: activeRubric._id }).sort({ order: 1 });

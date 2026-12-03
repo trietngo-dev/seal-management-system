@@ -30,9 +30,22 @@ const User = mongoose.model('User');
 const aiService = require('../github-ai/aiService');
 const { authenticateToken } = require('../auth/authMiddleware');
 const { addInAppJob, isQueueAvailable } = require('../notifications/notificationQueue');
-const { validateScoreSubmissionPolicy, buildScoreChangeSummary } = require('./scorePolicy');
-const { findActiveRubric } = require('./rubricResolver');
+const {
+  validateScoreSubmissionPolicy,
+  buildScoreChangeSummary,
+  isOnScoreStep,
+  scoreStepMessage,
+  SCORE_STEP,
+} = require('./scorePolicy');
+const {
+  findActiveRubric,
+  findRubricForTeam,
+  groupTeamsByRubric,
+  carryRubricsToRound,
+  homeTrackIdOf,
+} = require('./rubricResolver');
 const { findJudgeRoleForRound } = require('../teams/teamAccess');
+const { summarizeTeamScores, compareStandings } = require('./scoreMath');
 
 const AUTO_GRANT_WINDOW_MS = 5 * 60 * 1000;
 
@@ -660,6 +673,12 @@ router.post('/submit', authenticateToken, async (req, res) => {
     if (round.status === 'completed') {
       return res.status(400).json({ message: 'Vòng đấu này đã bị khoá. Điểm số đã được chốt và không thể sửa đổi.' });
     }
+    // The rubric follows the team from its qualifying track, so a sheet built on another
+    // track's rubric (e.g. a different team's in the shared final track) is rejected.
+    const teamRubric = await findRubricForTeam(round._id, team);
+    if (teamRubric && teamRubric._id.toString() !== rubric._id.toString()) {
+      return res.status(400).json({ message: 'Rubric không phải rubric áp dụng cho đội thi này. Vui lòng tải lại trang chấm điểm.' });
+    }
 
     // Verify user is a Judge or Coordinator in this event
     let userRole = await EventRole.findOne({
@@ -754,7 +773,7 @@ router.post('/submit', authenticateToken, async (req, res) => {
       const { criterionId, comment } = d;
       // Coerce explicitly: a string "5" would otherwise be concatenated into the total,
       // and null/undefined would slip past the range check below.
-      const scoreValue = typeof d.scoreValue === 'string' && d.scoreValue.trim() !== ''
+      const rawScoreValue = typeof d.scoreValue === 'string' && d.scoreValue.trim() !== ''
         ? Number(d.scoreValue)
         : d.scoreValue;
       const criterion = criterionId && criteriaList.find(c => c._id.toString() === criterionId.toString());
@@ -767,15 +786,21 @@ router.post('/submit', authenticateToken, async (req, res) => {
       }
       scoredCriterionIds.add(criterion._id.toString());
 
-      if (typeof scoreValue !== 'number' || !Number.isFinite(scoreValue)) {
+      if (typeof rawScoreValue !== 'number' || !Number.isFinite(rawScoreValue)) {
         return res.status(400).json({ message: `Điểm của tiêu chí "${criterion.name}" không hợp lệ.` });
       }
 
-      if (scoreValue < 0 || scoreValue > criterion.maxScore) {
+      if (rawScoreValue < 0 || rawScoreValue > criterion.maxScore) {
         return res.status(400).json({
-          message: `Score value ${scoreValue} violates boundaries (0 to ${criterion.maxScore}) for ${criterion.name}.`
+          message: `Score value ${rawScoreValue} violates boundaries (0 to ${criterion.maxScore}) for ${criterion.name}.`
         });
       }
+
+      if (!isOnScoreStep(rawScoreValue)) {
+        return res.status(400).json({ message: scoreStepMessage(criterion.name) });
+      }
+      // Store the exact step value (drops float noise such as 7.499999999)
+      const scoreValue = Math.round(rawScoreValue / SCORE_STEP) * SCORE_STEP;
 
       // Math weighted score: scoreValue * (weight / totalRubricWeight)
       const wScore = scoreValue * (criterion.weight / rubric.totalWeight);
@@ -810,7 +835,7 @@ router.post('/submit', authenticateToken, async (req, res) => {
         return res.status(400).json({ message: 'Điểm số của bạn cho đội thi này trong vòng đấu này đã bị khoá.' });
       }
       score.totalRawScore = totalRawScore;
-      score.totalWeightedScore = Math.round(totalWeightedScore * 100) / 100;
+      score.totalWeightedScore = totalWeightedScore; // unrounded: only the team's final score is rounded
       score.overallComment = overallComment;
       score.status = 'submitted';
       score.submittedAt = new Date();
@@ -826,7 +851,7 @@ router.post('/submit', authenticateToken, async (req, res) => {
         rubricId,
         judgeId: targetJudgeId,
         totalRawScore,
-        totalWeightedScore: Math.round(totalWeightedScore * 100) / 100,
+        totalWeightedScore,
         overallComment,
         status: 'submitted',
         submittedAt: new Date()
@@ -875,7 +900,7 @@ router.post('/submit', authenticateToken, async (req, res) => {
       actorId: req.user._id,
       action: 'submit_score',
       type: 'grading',
-      details: `Giám khảo ${req.user.fullName} đã nộp điểm cho đội thi: "${team.name}" (Điểm thô: ${totalRawScore}, Điểm quy đổi: ${score.totalWeightedScore})`
+      details: `Giám khảo ${req.user.fullName} đã nộp điểm cho đội thi: "${team.name}" (Điểm thô: ${totalRawScore}, Điểm Track: ${Number(score.totalWeightedScore.toFixed(4))})`
     });
     await scoreLog.save();
 
@@ -945,18 +970,14 @@ router.post('/lock-round', authenticateToken, async (req, res) => {
     const rankingsData = [];
     for (const team of teams) {
       const teamScores = scores.filter(s => s.teamId.toString() === team._id.toString());
-      const judgeCount = teamScores.length;
-
-      let averageScore = 0;
-      if (judgeCount > 0) {
-        const sum = teamScores.reduce((acc, s) => acc + s.totalWeightedScore, 0);
-        averageScore = Math.round((sum / judgeCount) * 100) / 100;
-      }
+      // Unrounded mean of the judges' track scores; finalScore = ROUND(mean, 1)
+      const { averageScore, finalScore, judgeCount } = summarizeTeamScores(teamScores.map(s => s.totalWeightedScore));
 
       rankingsData.push({
         teamId: team._id,
         trackId: team.trackId,
         averageScore,
+        finalScore,
         judgeCount
       });
     }
@@ -975,20 +996,20 @@ router.post('/lock-round', authenticateToken, async (req, res) => {
 
     for (const tId in tracksMap) {
       const trackTeams = tracksMap[tId];
-      trackTeams.sort((a, b) => b.averageScore - a.averageScore);
+      trackTeams.sort(compareStandings);
       trackTeams.forEach((item, idx) => {
         item.trackRank = idx + 1;
       });
     }
 
-    // 6. Sort overall by trackRank ascending, then averageScore descending
+    // 6. Sort overall by trackRank ascending, then final score (ROUND 1) descending
     rankingsData.sort((a, b) => {
       const aTrackRank = a.trackRank || 999;
       const bTrackRank = b.trackRank || 999;
       if (aTrackRank !== bTrackRank) {
         return aTrackRank - bTrackRank;
       }
-      return b.averageScore - a.averageScore;
+      return compareStandings(a, b);
     });
 
     // Get event/round details and build tracksCache
@@ -1015,7 +1036,7 @@ router.post('/lock-round', authenticateToken, async (req, res) => {
         roundId,
         teamId: item.teamId,
         averageScore: item.averageScore,
-        finalScore: item.averageScore, // custom edits can adjust later
+        finalScore: item.finalScore,
         judgeCount: item.judgeCount,
         rank,
         isAdvanced,
@@ -1304,16 +1325,12 @@ router.get('/live-ranking/:roundId', authenticateToken, async (req, res) => {
     // Calculate live average per team
     const rankingData = teams.map((team) => {
       const teamScores = scores.filter(s => s.teamId.toString() === team._id.toString());
-      const judgeCount = teamScores.length;
-      let averageScore = 0;
-      if (judgeCount > 0) {
-        const sum = teamScores.reduce((acc, s) => acc + s.totalWeightedScore, 0);
-        averageScore = Math.round((sum / judgeCount) * 100) / 100;
-      }
+      const { averageScore, finalScore, judgeCount } = summarizeTeamScores(teamScores.map(s => s.totalWeightedScore));
       return {
         teamId: { _id: team._id, name: team.name, topicSubmission: team.topicSubmission },
         trackId: team.trackId,
         averageScore,
+        finalScore,
         judgeCount,
         judges: teamScores.map(s => ({
           _id: s.judgeId?._id,
@@ -1338,20 +1355,20 @@ router.get('/live-ranking/:roundId', authenticateToken, async (req, res) => {
 
     for (const tId in tracksMap) {
       const trackTeams = tracksMap[tId];
-      trackTeams.sort((a, b) => b.averageScore - a.averageScore);
+      trackTeams.sort(compareStandings);
       trackTeams.forEach((item, idx) => {
         item.trackRank = idx + 1;
       });
     }
 
-    // Sort overall by trackRank ascending, then averageScore descending
+    // Sort overall by trackRank ascending, then final score (ROUND 1) descending
     rankingData.sort((a, b) => {
       const aTrackRank = a.trackRank || 999;
       const bTrackRank = b.trackRank || 999;
       if (aTrackRank !== bTrackRank) {
         return aTrackRank - bTrackRank;
       }
-      return b.averageScore - a.averageScore;
+      return compareStandings(a, b);
     });
 
     const tracksCache = {};
@@ -1423,16 +1440,12 @@ router.get('/judge-ranking/:roundId', authenticateToken, async (req, res) => {
     // Calculate live average per team (excluding detailed judge breakdown for judges' view)
     const rankingData = teams.map((team) => {
       const teamScores = scores.filter(s => s.teamId.toString() === team._id.toString());
-      const judgeCount = teamScores.length;
-      let averageScore = 0;
-      if (judgeCount > 0) {
-        const sum = teamScores.reduce((acc, s) => acc + s.totalWeightedScore, 0);
-        averageScore = Math.round((sum / judgeCount) * 100) / 100;
-      }
+      const { averageScore, finalScore, judgeCount } = summarizeTeamScores(teamScores.map(s => s.totalWeightedScore));
       return {
         teamId: { _id: team._id, name: team.name, topicSubmission: team.topicSubmission },
         trackId: team.trackId,
         averageScore,
+        finalScore,
         judgeCount,
         isLive: true
       };
@@ -1459,20 +1472,20 @@ router.get('/judge-ranking/:roundId', authenticateToken, async (req, res) => {
 
     for (const tId in tracksMap) {
       const trackTeams = tracksMap[tId];
-      trackTeams.sort((a, b) => b.averageScore - a.averageScore);
+      trackTeams.sort(compareStandings);
       trackTeams.forEach((item, idx) => {
         item.trackRank = idx + 1;
       });
     }
 
-    // Sort overall by trackRank ascending, then averageScore descending
+    // Sort overall by trackRank ascending, then final score (ROUND 1) descending
     rankingData.sort((a, b) => {
       const aTrackRank = a.trackRank || 999;
       const bTrackRank = b.trackRank || 999;
       if (aTrackRank !== bTrackRank) {
         return aTrackRank - bTrackRank;
       }
-      return b.averageScore - a.averageScore;
+      return compareStandings(a, b);
     });
 
     rankingData.forEach((item, idx) => {
@@ -1562,6 +1575,18 @@ router.post('/advance-round', authenticateToken, async (req, res) => {
 
       // Promote teams to next round and assign to the consolidated track while preserving originalTrackId
       const teamsToPromote = await Team.find({ _id: { $in: advancedTeamIds } });
+
+      // Each team keeps the rubric of its qualifying track: copy those rubrics into the next round
+      const { missing: tracksWithoutRubric } = await carryRubricsToRound({
+        fromRoundId: currentRound._id,
+        toRoundId: nextRound._id,
+        homeTrackIds: teamsToPromote.map(homeTrackIdOf),
+        actorId: req.user._id,
+      });
+      if (tracksWithoutRubric.length > 0) {
+        console.warn(`[advance-round] No rubric to carry into "${nextRound.name}" for tracks: ${tracksWithoutRubric.join(', ')}`);
+      }
+
       for (const t of teamsToPromote) {
         if (!t.originalTrackId && t.trackId) {
           t.originalTrackId = t.trackId;
@@ -1734,353 +1759,357 @@ router.get('/export-grading-sheet/:roundId', authenticateToken, async (req, res)
       }
     }
 
-    // 2. Rubric that applies to this track (track-specific, else round-wide) and its criteria
-    const rubric = await findActiveRubric(round._id, track?._id);
-    if (!rubric) {
-      return res.status(400).json({ message: 'Vòng thi này chưa được cấu hình Rubric chấm điểm.' });
-    }
-    const criteria = await Criterion.find({ rubricId: rubric._id }).sort({ order: 1 });
-
-    // 3. Get Teams
+    // 2. Get Teams
     const teamsQuery = { eventId: round.eventId, status: 'confirmed' };
     if (track) {
       teamsQuery.trackId = track._id;
     }
     const teams = await Team.find(teamsQuery).populate('topicSubmission');
 
+    // 3. Rubric of each team: the final track mixes teams from several qualifying tracks,
+    // each graded with its own rubric, so every rubric gets its own sheet.
+    let rubricGroups = await groupTeamsByRubric(round._id, teams);
+    if (rubricGroups.length === 0) {
+      const fallbackRubric = await findActiveRubric(round._id, track?._id);
+      if (!fallbackRubric) {
+        return res.status(400).json({ message: 'Vòng thi này chưa được cấu hình Rubric chấm điểm.' });
+      }
+      rubricGroups = [{ rubric: fallbackRubric, teams }];
+    }
+    const isMultiRubric = rubricGroups.length > 1;
+
     const wb = XLSX.utils.book_new();
-    let wsData = [];
     let title = '';
-    let subtitle = '';
-    let metadataRow = '';
-    let headerRowCount = 1;
-    let extraMerges = [];
-    let totalDataRows = 0;
 
-    // Check if we are exporting for a specific judge or summary
-    if (targetJudgeId) {
-      // --- CASE 1: INDIVIDUAL JUDGE SCORING SHEET ---
-      const judge = await User.findById(targetJudgeId);
-      if (!judge) return res.status(404).json({ message: 'Judge not found.' });
+    for (const [groupIdx, group] of rubricGroups.entries()) {
+      const { rubric, teams: groupTeams } = group;
+      const criteria = await Criterion.find({ rubricId: rubric._id }).sort({ order: 1 });
+      const rubricLabel = isMultiRubric ? ` | Rubric: ${rubric.name}` : '';
+      let wsData = [];
+      let subtitle = '';
+      let metadataRow = '';
+      let headerRowCount = 1;
+      let extraMerges = [];
+      let totalDataRows = 0;
 
-      title = `PHIẾU CHẤM ĐIỂM CHI TIẾT - GIÁM KHẢO`;
-      subtitle = event.name.toUpperCase();
-      metadataRow = `Vòng thi: ${round.name} | Bảng đấu: ${track ? track.name : 'Tất cả'} | Giám khảo: ${judge.fullName}`;
+      // Check if we are exporting for a specific judge or summary
+      if (targetJudgeId) {
+        // --- CASE 1: INDIVIDUAL JUDGE SCORING SHEET ---
+        const judge = await User.findById(targetJudgeId);
+        if (!judge) return res.status(404).json({ message: 'Judge not found.' });
 
-      // Build table headers
-      // Build table headers
-      // STT | Tên Đội | Criteria 1 | ... | Criteria N | Tổng Điểm | Nhận Xét
-      const headers = ["STT", "Tên Đội Thi"];
-      criteria.forEach(c => {
-        const weightPercent = c.weight > 1 ? c.weight : c.weight * 100;
-        headers.push(`${c.code}\n(${weightPercent}%)`);
-      });
-      headers.push("Tổng Điểm\n", "Ý Kiến / Nhận Xét");
+        title = `PHIẾU CHẤM ĐIỂM CHI TIẾT - GIÁM KHẢO`;
+        subtitle = event.name.toUpperCase();
+        metadataRow = `Vòng thi: ${round.name} | Bảng đấu: ${track ? track.name : 'Tất cả'}${rubricLabel} | Giám khảo: ${judge.fullName}`;
 
-      wsData.push([title], [subtitle], [metadataRow], [], headers);
-
-      // Fetch judge's scores
-      const scores = await Score.find({
-        roundId: round._id,
-        judgeId: judge._id,
-        teamId: { $in: teams.map(t => t._id) }
-      });
-      const scoreIds = scores.map(s => s._id);
-      const scoreDetails = await ScoreDetail.find({ scoreId: { $in: scoreIds } });
-
-      teams.forEach((team, idx) => {
-        const row = [
-          idx + 1,
-          team.name
-        ];
-
-        const teamScore = scores.find(s => s.teamId.toString() === team._id.toString());
-
+        // Build table headers
+        // Build table headers
+        // STT | Tên Đội | Criteria 1 | ... | Criteria N | Tổng Điểm | Nhận Xét
+        const headers = ["STT", "Tên Đội Thi"];
         criteria.forEach(c => {
-          if (teamScore) {
-            const detail = scoreDetails.find(d =>
-              d.scoreId.toString() === teamScore._id.toString() &&
-              d.criterionId.toString() === c._id.toString()
-            );
-            row.push(detail ? detail.scoreValue : 0);
-          } else {
-            row.push(0); // Not graded yet
-          }
+          const weightPercent = c.weight > 1 ? c.weight : c.weight * 100;
+          headers.push(`${c.code}\n(${weightPercent}%)`);
         });
+        headers.push("Tổng Điểm\n", "Ý Kiến / Nhận Xét");
 
-        row.push(teamScore ? teamScore.totalWeightedScore : 0);
-        row.push(teamScore ? (teamScore.overallComment || '') : '');
-        wsData.push(row);
-      });
+        wsData.push([title], [subtitle], [metadataRow], [], headers);
 
-      totalDataRows = teams.length;
+        // Fetch judge's scores
+        const scores = await Score.find({
+          roundId: round._id,
+          judgeId: judge._id,
+          teamId: { $in: groupTeams.map(t => t._id) }
+        });
+        const scoreIds = scores.map(s => s._id);
+        const scoreDetails = await ScoreDetail.find({ scoreId: { $in: scoreIds } });
 
-      // Signature section
-      const signRowStart = wsData.length + 2;
-      wsData.push([]); // blank row
-      wsData.push([]); // blank row
+        groupTeams.forEach((team, idx) => {
+          const row = [
+            idx + 1,
+            team.name
+          ];
 
-      // We will place signatures on columns: Column B (index 1) and Column G/H (index 2+N)
-      const sigRow = [];
-      sigRow[1] = "TRƯỞNG BAN TỔ CHỨC";
-      sigRow[2 + criteria.length] = "GIÁM KHẢO XÁC NHẬN";
-      wsData.push(sigRow);
+          const teamScore = scores.find(s => s.teamId.toString() === team._id.toString());
 
-      const subSigRow = [];
-      subSigRow[1] = "(Ký và ghi rõ họ tên)";
-      subSigRow[2 + criteria.length] = "(Ký và ghi rõ họ tên)";
-      wsData.push(subSigRow);
-
-      // Add 4 empty rows for space to sign
-      wsData.push([], [], [], []);
-
-      const nameSigRow = [];
-      nameSigRow[1] = ".......................................";
-      nameSigRow[2 + criteria.length] = judge.fullName;
-      wsData.push(nameSigRow);
-
-    } else {
-      // --- CASE 2: SUMMARY GRADING SHEET (ALL JUDGES) ---
-      title = `BẢNG TỔNG HỢP ĐIỂM ĐÁNH GIÁ`;
-      subtitle = event.name.toUpperCase();
-      metadataRow = `Vòng thi: ${round.name} | Bảng đấu: ${track ? track.name : 'Tất cả'}`;
-
-      // Get all scores for this round and these teams
-      const scores = await Score.find({
-        roundId: round._id,
-        teamId: { $in: teams.map(t => t._id) },
-        status: { $in: ['submitted', 'locked'] }
-      }).populate('judgeId', 'fullName email');
-
-      // Fetch all score details for these scores to compute criteria averages
-      const scoreIds = scores.map(s => s._id);
-      const scoreDetails = await ScoreDetail.find({ scoreId: { $in: scoreIds } });
-
-      // Unique judges who graded
-      const uniqueJudgesMap = {};
-      scores.forEach(s => {
-        if (s.judgeId) {
-          uniqueJudgesMap[s.judgeId._id.toString()] = s.judgeId;
-        }
-      });
-      const judges = Object.values(uniqueJudgesMap);
-
-      // Table Headers (single row, vertical layout):
-      // STT | Tên Đội Thi | Giám Khảo | C1 (w%) | ... | CN (w%) | Tổng Điểm | Điểm TB | Thứ Hạng
-      const headers = ["STT", "Tên Đội Thi", "Giám Khảo"];
-      criteria.forEach(c => {
-        const weightPercent = c.weight > 1 ? c.weight : c.weight * 100;
-        headers.push(`${c.code}\n(${weightPercent}%)`);
-      });
-      headers.push("Tổng Điểm", "Điểm Trung Bình", "Thứ Hạng");
-      wsData.push([title], [subtitle], [metadataRow], [], headers);
-
-      // Build row data for each team (vertical: each judge = one row)
-      const teamDataForSort = teams.map((team) => {
-        const teamScores = scores.filter(s => s.teamId.toString() === team._id.toString());
-        const judgeCount = teamScores.length;
-
-        let averageScore = 0;
-        if (judgeCount > 0) {
-          const sum = teamScores.reduce((acc, s) => acc + s.totalWeightedScore, 0);
-          averageScore = Math.round((sum / judgeCount) * 100) / 100;
-        }
-
-        return { team, teamScores, averageScore };
-      });
-
-      // Sort by averageScore descending to calculate rankings
-      teamDataForSort.sort((a, b) => b.averageScore - a.averageScore);
-
-      // Track data row start for merge calculations
-      const dataRowStart = wsData.length; // row index where data begins (should be 5)
-      let currentRow = dataRowStart;
-
-      teamDataForSort.forEach((item, idx) => {
-        const { team, teamScores, averageScore } = item;
-        const judgeCount = judges.length;
-        const rowsForTeam = judgeCount + 1; // N judge rows + 1 summary row
-
-        // Judge rows: one row per judge
-        judges.forEach(j => {
-          const ts = teamScores.find(s => s.judgeId._id.toString() === j._id.toString());
-          const row = ['', '', j.fullName];
           criteria.forEach(c => {
-            if (!ts) { row.push('-'); return; }
-            const detail = scoreDetails.find(d =>
-              d.scoreId.toString() === ts._id.toString() &&
-              d.criterionId.toString() === c._id.toString()
-            );
-            row.push(detail ? detail.scoreValue : '-');
+            if (teamScore) {
+              const detail = scoreDetails.find(d =>
+                d.scoreId.toString() === teamScore._id.toString() &&
+                d.criterionId.toString() === c._id.toString()
+              );
+              row.push(detail ? detail.scoreValue : 0);
+            } else {
+              row.push(0); // Not graded yet
+            }
           });
-          row.push(ts ? ts.totalWeightedScore : '-'); // Tổng Điểm
-          row.push(''); // Điểm TB (empty for judge rows)
-          row.push(''); // Thứ Hạng (empty for judge rows)
+
+          row.push(teamScore ? teamScore.totalWeightedScore : 0);
+          row.push(teamScore ? (teamScore.overallComment || '') : '');
           wsData.push(row);
         });
 
-        // Summary row for this team
-        const summaryRow = ['', '', ''];
-        // Empty criteria cells for summary row
-        criteria.forEach(() => summaryRow.push(''));
-        summaryRow.push(''); // Tổng Điểm (empty)
-        summaryRow.push(averageScore); // Điểm TB
-        summaryRow.push(idx + 1); // Thứ Hạng
-        wsData.push(summaryRow);
+        totalDataRows = groupTeams.length;
 
-        // Set STT and Team Name in the first row of this team block
-        const firstRowIdx = currentRow;
-        wsData[firstRowIdx][0] = idx + 1; // STT
-        wsData[firstRowIdx][1] = team.name; // Tên Đội
+        // Signature section
+        const signRowStart = wsData.length + 2;
+        wsData.push([]); // blank row
+        wsData.push([]); // blank row
 
-        // Merge STT, Tên Đội vertically across all rows for this team
-        if (rowsForTeam > 1) {
-          extraMerges.push({ s: { r: firstRowIdx, c: 0 }, e: { r: firstRowIdx + rowsForTeam - 1, c: 0 } });
-          extraMerges.push({ s: { r: firstRowIdx, c: 1 }, e: { r: firstRowIdx + rowsForTeam - 1, c: 1 } });
-        }
+        // We will place signatures on columns: Column B (index 1) and Column G/H (index 2+N)
+        const sigRow = [];
+        sigRow[1] = "TRƯỞNG BAN TỔ CHỨC";
+        sigRow[2 + criteria.length] = "GIÁM KHẢO XÁC NHẬN";
+        wsData.push(sigRow);
 
-        currentRow += rowsForTeam;
-      });
+        const subSigRow = [];
+        subSigRow[1] = "(Ký và ghi rõ họ tên)";
+        subSigRow[2 + criteria.length] = "(Ký và ghi rõ họ tên)";
+        wsData.push(subSigRow);
 
-      totalDataRows = currentRow - dataRowStart;
+        // Add 4 empty rows for space to sign
+        wsData.push([], [], [], []);
 
-      // Signature section
-      wsData.push([]); // blank row
-      wsData.push([]); // blank row
+        const nameSigRow = [];
+        nameSigRow[1] = ".......................................";
+        nameSigRow[2 + criteria.length] = judge.fullName;
+        wsData.push(nameSigRow);
 
-      const maxColCount = headers.length;
-      const sigColRight = Math.min(Math.floor(maxColCount / 2) + 1, maxColCount - 1);
-      const sigRow = [];
-      sigRow[1] = "GIÁM KHẢO";
-      sigRow[sigColRight] = "TRƯỞNG BAN TỔ CHỨC";
-      wsData.push(sigRow);
+      } else {
+        // --- CASE 2: SUMMARY GRADING SHEET (ALL JUDGES) ---
+        title = `BẢNG TỔNG HỢP ĐIỂM ĐÁNH GIÁ`;
+        subtitle = event.name.toUpperCase();
+        metadataRow = `Vòng thi: ${round.name} | Bảng đấu: ${track ? track.name : 'Tất cả'}${rubricLabel}`;
 
-      const subSigRow = [];
-      subSigRow[1] = "(Ký và ghi rõ họ tên)";
-      subSigRow[sigColRight] = "(Ký và ghi rõ họ tên)";
-      wsData.push(subSigRow);
+        // Get all scores for this round and these teams
+        const scores = await Score.find({
+          roundId: round._id,
+          teamId: { $in: groupTeams.map(t => t._id) },
+          status: { $in: ['submitted', 'locked'] }
+        }).populate('judgeId', 'fullName email');
 
-      // Add 4 empty rows for space to sign
-      wsData.push([], [], [], []);
+        // Fetch all score details for these scores to compute criteria averages
+        const scoreIds = scores.map(s => s._id);
+        const scoreDetails = await ScoreDetail.find({ scoreId: { $in: scoreIds } });
 
-      const nameSigRow = [];
-      nameSigRow[1] = ".......................................";
-      nameSigRow[sigColRight] = ".......................................";
-      nameSigRow[sigColRight] = ".......................................";
-      wsData.push(nameSigRow);
-    }
-
-    const ws = XLSX.utils.aoa_to_sheet(wsData);
-
-    // Merge title cells
-    const maxCols = Math.max(...wsData.map(r => r.length || 0), 7);
-    ws['!merges'] = [
-      { s: { r: 0, c: 0 }, e: { r: 0, c: maxCols - 1 } },
-      { s: { r: 1, c: 0 }, e: { r: 1, c: maxCols - 1 } },
-      { s: { r: 2, c: 0 }, e: { r: 2, c: maxCols - 1 } },
-      ...extraMerges
-    ];
-
-    // Set column widths
-    ws['!cols'] = [
-      { wch: 6 },  // STT
-      { wch: 28 }  // Tên Đội Thi
-    ];
-    for (let c = 2; c < maxCols; c++) {
-      ws['!cols'].push({ wch: 18 });
-    }
-    if (targetJudgeId) {
-      // Make comment/remark column wider for individual judge sheets
-      ws['!cols'][maxCols - 1] = { wch: 40 };
-    }
-
-    // Apply beautiful styling
-    const range = XLSX.utils.decode_range(ws['!ref']);
-    const numDataRows = totalDataRows || teams.length;
-    const headerRowIdx = 4;
-    const dataStartRowIdx = headerRowIdx + headerRowCount;
-    const dataEndRowIdx = dataStartRowIdx + numDataRows - 1;
-
-    for (let r = range.s.r; r <= range.e.r; ++r) {
-      for (let c = range.s.c; c <= range.e.c; ++c) {
-        const cellRef = XLSX.utils.encode_cell({ r, c });
-        if (!ws[cellRef]) continue;
-
-        const cell = ws[cellRef];
-        cell.s = cell.s || {};
-
-        if (r === 0) {
-          // Title
-          cell.s.font = { bold: true, size: 14, name: 'Calibri', color: { rgb: '0F172A' } };
-          cell.s.alignment = { horizontal: 'center', vertical: 'center' };
-        } else if (r === 1) {
-          // Subtitle
-          cell.s.font = { bold: true, size: 11, name: 'Calibri', color: { rgb: '475569' } };
-          cell.s.alignment = { horizontal: 'center', vertical: 'center' };
-        } else if (r === 2) {
-          // Metadata
-          cell.s.font = { italic: true, size: 10, name: 'Calibri', color: { rgb: '475569' } };
-          cell.s.alignment = { horizontal: 'center', vertical: 'center' };
-        } else if (r >= headerRowIdx && r < dataStartRowIdx) {
-          // Table Header
-          cell.s.font = { bold: true, name: 'Calibri', color: { rgb: 'FFFFFF' }, size: 10 };
-          cell.s.fill = { patternType: 'solid', fgColor: { rgb: '1E293B' } }; // Dark blue slate
-          cell.s.alignment = { horizontal: 'center', vertical: 'center', wrapText: true };
-          cell.s.border = {
-            top: { style: 'medium', color: { rgb: '475569' } },
-            bottom: { style: 'medium', color: { rgb: '475569' } },
-            left: { style: 'thin', color: { rgb: 'CBD5E1' } },
-            right: { style: 'thin', color: { rgb: 'CBD5E1' } }
-          };
-        } else if (r >= dataStartRowIdx && r <= dataEndRowIdx) {
-          // Table Data
-          cell.s.font = { name: 'Calibri', size: 10 };
-          cell.s.alignment = {
-            vertical: 'center',
-            horizontal: c === 0 || c >= 3 ? 'center' : 'left',
-            wrapText: true
-          };
-          cell.s.border = {
-            top: { style: 'thin', color: { rgb: 'E2E8F0' } },
-            bottom: { style: 'thin', color: { rgb: 'E2E8F0' } },
-            left: { style: 'thin', color: { rgb: 'E2E8F0' } },
-            right: { style: 'thin', color: { rgb: 'E2E8F0' } }
-          };
-          // Alternating row background
-          if (r % 2 === 1) {
-            cell.s.fill = { patternType: 'solid', fgColor: { rgb: 'F8FAFC' } };
+        // Unique judges who graded
+        const uniqueJudgesMap = {};
+        scores.forEach(s => {
+          if (s.judgeId) {
+            uniqueJudgesMap[s.judgeId._id.toString()] = s.judgeId;
           }
-        } else if (r > dataEndRowIdx) {
-          // Signature Block
-          cell.s.font = { name: 'Calibri', size: 10 };
-          if (r === dataEndRowIdx + 3) {
-            cell.s.font.bold = true;
+        });
+        const judges = Object.values(uniqueJudgesMap);
+
+        // Table Headers (single row, vertical layout):
+        // STT | Tên Đội Thi | Giám Khảo | C1 (w%) | ... | CN (w%) | Tổng Điểm | Điểm TB | Thứ Hạng
+        const headers = ["STT", "Tên Đội Thi", "Giám Khảo"];
+        criteria.forEach(c => {
+          const weightPercent = c.weight > 1 ? c.weight : c.weight * 100;
+          headers.push(`${c.code}\n(${weightPercent}%)`);
+        });
+        headers.push("Điểm Track (GK)", "Điểm Cuối\n(ROUND 1)", "Thứ Hạng");
+        wsData.push([title], [subtitle], [metadataRow], [], headers);
+
+        // Build row data for each team (vertical: each judge = one row)
+        const teamDataForSort = groupTeams.map((team) => {
+          const teamScores = scores.filter(s => s.teamId.toString() === team._id.toString());
+          const { averageScore, finalScore } = summarizeTeamScores(teamScores.map(s => s.totalWeightedScore));
+          return { team, teamScores, averageScore, finalScore };
+        });
+
+        // Rank by the official final score (ROUND 1), ties by the unrounded average
+        teamDataForSort.sort(compareStandings);
+
+        // Track data row start for merge calculations
+        const dataRowStart = wsData.length; // row index where data begins (should be 5)
+        let currentRow = dataRowStart;
+
+        teamDataForSort.forEach((item, idx) => {
+          const { team, teamScores, finalScore } = item;
+          const judgeCount = judges.length;
+          const rowsForTeam = judgeCount + 1; // N judge rows + 1 summary row
+
+          // Judge rows: one row per judge
+          judges.forEach(j => {
+            const ts = teamScores.find(s => s.judgeId._id.toString() === j._id.toString());
+            const row = ['', '', j.fullName];
+            criteria.forEach(c => {
+              if (!ts) { row.push('-'); return; }
+              const detail = scoreDetails.find(d =>
+                d.scoreId.toString() === ts._id.toString() &&
+                d.criterionId.toString() === c._id.toString()
+              );
+              row.push(detail ? detail.scoreValue : '-');
+            });
+            row.push(ts ? ts.totalWeightedScore : '-'); // Tổng Điểm
+            row.push(''); // Điểm TB (empty for judge rows)
+            row.push(''); // Thứ Hạng (empty for judge rows)
+            wsData.push(row);
+          });
+
+          // Summary row for this team
+          const summaryRow = ['', '', ''];
+          // Empty criteria cells for summary row
+          criteria.forEach(() => summaryRow.push(''));
+          summaryRow.push(''); // Tổng Điểm (empty)
+          summaryRow.push(finalScore); // Điểm cuối = ROUND(trung bình, 1)
+          summaryRow.push(idx + 1); // Thứ Hạng
+          wsData.push(summaryRow);
+
+          // Set STT and Team Name in the first row of this team block
+          const firstRowIdx = currentRow;
+          wsData[firstRowIdx][0] = idx + 1; // STT
+          wsData[firstRowIdx][1] = team.name; // Tên Đội
+
+          // Merge STT, Tên Đội vertically across all rows for this team
+          if (rowsForTeam > 1) {
+            extraMerges.push({ s: { r: firstRowIdx, c: 0 }, e: { r: firstRowIdx + rowsForTeam - 1, c: 0 } });
+            extraMerges.push({ s: { r: firstRowIdx, c: 1 }, e: { r: firstRowIdx + rowsForTeam - 1, c: 1 } });
           }
-          if (r === dataEndRowIdx + 4) {
-            cell.s.font.italic = true;
-            cell.s.font.size = 9;
+
+          currentRow += rowsForTeam;
+        });
+
+        totalDataRows = currentRow - dataRowStart;
+
+        // Signature section
+        wsData.push([]); // blank row
+        wsData.push([]); // blank row
+
+        const maxColCount = headers.length;
+        const sigColRight = Math.min(Math.floor(maxColCount / 2) + 1, maxColCount - 1);
+        const sigRow = [];
+        sigRow[1] = "GIÁM KHẢO";
+        sigRow[sigColRight] = "TRƯỞNG BAN TỔ CHỨC";
+        wsData.push(sigRow);
+
+        const subSigRow = [];
+        subSigRow[1] = "(Ký và ghi rõ họ tên)";
+        subSigRow[sigColRight] = "(Ký và ghi rõ họ tên)";
+        wsData.push(subSigRow);
+
+        // Add 4 empty rows for space to sign
+        wsData.push([], [], [], []);
+
+        const nameSigRow = [];
+        nameSigRow[1] = ".......................................";
+        nameSigRow[sigColRight] = ".......................................";
+        nameSigRow[sigColRight] = ".......................................";
+        wsData.push(nameSigRow);
+      }
+
+      const ws = XLSX.utils.aoa_to_sheet(wsData);
+
+      // Merge title cells
+      const maxCols = Math.max(...wsData.map(r => r.length || 0), 7);
+      ws['!merges'] = [
+        { s: { r: 0, c: 0 }, e: { r: 0, c: maxCols - 1 } },
+        { s: { r: 1, c: 0 }, e: { r: 1, c: maxCols - 1 } },
+        { s: { r: 2, c: 0 }, e: { r: 2, c: maxCols - 1 } },
+        ...extraMerges
+      ];
+
+      // Set column widths
+      ws['!cols'] = [
+        { wch: 6 },  // STT
+        { wch: 28 }  // Tên Đội Thi
+      ];
+      for (let c = 2; c < maxCols; c++) {
+        ws['!cols'].push({ wch: 18 });
+      }
+      if (targetJudgeId) {
+        // Make comment/remark column wider for individual judge sheets
+        ws['!cols'][maxCols - 1] = { wch: 40 };
+      }
+
+      // Apply beautiful styling
+      const range = XLSX.utils.decode_range(ws['!ref']);
+      const numDataRows = totalDataRows || groupTeams.length;
+      const headerRowIdx = 4;
+      const dataStartRowIdx = headerRowIdx + headerRowCount;
+      const dataEndRowIdx = dataStartRowIdx + numDataRows - 1;
+
+      for (let r = range.s.r; r <= range.e.r; ++r) {
+        for (let c = range.s.c; c <= range.e.c; ++c) {
+          const cellRef = XLSX.utils.encode_cell({ r, c });
+          if (!ws[cellRef]) continue;
+
+          const cell = ws[cellRef];
+          cell.s = cell.s || {};
+
+          if (r === 0) {
+            // Title
+            cell.s.font = { bold: true, size: 14, name: 'Calibri', color: { rgb: '0F172A' } };
+            cell.s.alignment = { horizontal: 'center', vertical: 'center' };
+          } else if (r === 1) {
+            // Subtitle
+            cell.s.font = { bold: true, size: 11, name: 'Calibri', color: { rgb: '475569' } };
+            cell.s.alignment = { horizontal: 'center', vertical: 'center' };
+          } else if (r === 2) {
+            // Metadata
+            cell.s.font = { italic: true, size: 10, name: 'Calibri', color: { rgb: '475569' } };
+            cell.s.alignment = { horizontal: 'center', vertical: 'center' };
+          } else if (r >= headerRowIdx && r < dataStartRowIdx) {
+            // Table Header
+            cell.s.font = { bold: true, name: 'Calibri', color: { rgb: 'FFFFFF' }, size: 10 };
+            cell.s.fill = { patternType: 'solid', fgColor: { rgb: '1E293B' } }; // Dark blue slate
+            cell.s.alignment = { horizontal: 'center', vertical: 'center', wrapText: true };
+            cell.s.border = {
+              top: { style: 'medium', color: { rgb: '475569' } },
+              bottom: { style: 'medium', color: { rgb: '475569' } },
+              left: { style: 'thin', color: { rgb: 'CBD5E1' } },
+              right: { style: 'thin', color: { rgb: 'CBD5E1' } }
+            };
+          } else if (r >= dataStartRowIdx && r <= dataEndRowIdx) {
+            // Table Data
+            cell.s.font = { name: 'Calibri', size: 10 };
+            cell.s.alignment = {
+              vertical: 'center',
+              horizontal: c === 0 || c >= 3 ? 'center' : 'left',
+              wrapText: true
+            };
+            cell.s.border = {
+              top: { style: 'thin', color: { rgb: 'E2E8F0' } },
+              bottom: { style: 'thin', color: { rgb: 'E2E8F0' } },
+              left: { style: 'thin', color: { rgb: 'E2E8F0' } },
+              right: { style: 'thin', color: { rgb: 'E2E8F0' } }
+            };
+            // Alternating row background
+            if (r % 2 === 1) {
+              cell.s.fill = { patternType: 'solid', fgColor: { rgb: 'F8FAFC' } };
+            }
+          } else if (r > dataEndRowIdx) {
+            // Signature Block
+            cell.s.font = { name: 'Calibri', size: 10 };
+            if (r === dataEndRowIdx + 3) {
+              cell.s.font.bold = true;
+            }
+            if (r === dataEndRowIdx + 4) {
+              cell.s.font.italic = true;
+              cell.s.font.size = 9;
+            }
+            if (r === range.e.r && c !== 1) {
+              cell.s.font.bold = true; // Bold name of judge/secretary at the end
+            }
+            cell.s.alignment = { horizontal: 'center', vertical: 'center' };
           }
-          if (r === range.e.r && c !== 1) {
-            cell.s.font.bold = true; // Bold name of judge/secretary at the end
-          }
-          cell.s.alignment = { horizontal: 'center', vertical: 'center' };
         }
       }
-    }
 
-    // Set row heights
-    ws['!rows'] = [];
-    ws['!rows'][0] = { hpx: 30 }; // Title
-    ws['!rows'][1] = { hpx: 20 }; // Subtitle
-    ws['!rows'][2] = { hpx: 20 }; // Metadata
-    for (let hr = headerRowIdx; hr < dataStartRowIdx; hr++) {
-      ws['!rows'][hr] = { hpx: 28 }; // Table header(s)
-    }
-    for (let r = dataStartRowIdx; r <= dataEndRowIdx; r++) {
-      ws['!rows'][r] = { hpx: 24 }; // Data rows
-    }
+      // Set row heights
+      ws['!rows'] = [];
+      ws['!rows'][0] = { hpx: 30 }; // Title
+      ws['!rows'][1] = { hpx: 20 }; // Subtitle
+      ws['!rows'][2] = { hpx: 20 }; // Metadata
+      for (let hr = headerRowIdx; hr < dataStartRowIdx; hr++) {
+        ws['!rows'][hr] = { hpx: 28 }; // Table header(s)
+      }
+      for (let r = dataStartRowIdx; r <= dataEndRowIdx; r++) {
+        ws['!rows'][r] = { hpx: 24 }; // Data rows
+      }
 
-    XLSX.utils.book_append_sheet(wb, ws, 'Grading_Sheet');
+      XLSX.utils.book_append_sheet(wb, ws, isMultiRubric ? `Grading_Sheet_${groupIdx + 1}` : 'Grading_Sheet');
+    }
 
     const buffer = XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' });
     const safeTitle = title.replace(/\s+/g, '_');
@@ -2128,21 +2157,7 @@ router.get('/track/:trackId/round/:roundId/import-template', authenticateToken, 
       }
     }
 
-    // 1. Get rubric and criteria for this round
-    let rubric = await findActiveRubric(round._id, track._id);
-    if (!rubric) {
-      rubric = await Rubric.findOne({ roundId: round._id });
-    }
-    if (!rubric) {
-      return res.status(400).json({ message: 'Vòng thi này chưa được cấu hình Rubric chấm điểm.' });
-    }
-
-    const criteria = await Criterion.find({ rubricId: rubric._id }).sort({ order: 1 });
-    if (criteria.length === 0) {
-      return res.status(400).json({ message: 'Rubric chưa có tiêu chí chấm điểm nào.' });
-    }
-
-    // 2. Get teams in this track (or originalTrackId)
+    // 1. Get teams in this track (or originalTrackId)
     let teams = await Team.find({
       eventId: round.eventId,
       $or: [{ trackId: track._id }, { originalTrackId: track._id }],
@@ -2155,6 +2170,24 @@ router.get('/track/:trackId/round/:roundId/import-template', authenticateToken, 
         trackId: track._id
       }).sort({ name: 1 });
     }
+
+    // 2. Rubric of each team: the final track mixes teams from several qualifying tracks,
+    // each graded with its own rubric, so every rubric gets its own form sheet.
+    let rubricGroups = await groupTeamsByRubric(round._id, teams);
+    if (rubricGroups.length === 0) {
+      const fallbackRubric = await findActiveRubric(round._id, track._id) || await Rubric.findOne({ roundId: round._id });
+      if (!fallbackRubric) {
+        return res.status(400).json({ message: 'Vòng thi này chưa được cấu hình Rubric chấm điểm.' });
+      }
+      rubricGroups = [{ rubric: fallbackRubric, teams }];
+    }
+    for (const group of rubricGroups) {
+      group.criteria = await Criterion.find({ rubricId: group.rubric._id }).sort({ order: 1 });
+      if (group.criteria.length === 0) {
+        return res.status(400).json({ message: `Rubric "${group.rubric.name}" chưa có tiêu chí chấm điểm nào.` });
+      }
+    }
+    const isMultiRubric = rubricGroups.length > 1;
 
     // 3. Get all active judges for this event / round / track
     const judgeRoles = await EventRole.find({
@@ -2195,206 +2228,209 @@ router.get('/track/:trackId/round/:roundId/import-template', authenticateToken, 
 
     // 5. Create Excel Workbook
     const wb = XLSX.utils.book_new();
+    for (const [groupIdx, group] of rubricGroups.entries()) {
+      const { rubric, criteria, teams: groupTeams } = group;
 
-    // ================= SHEET 1: FORM_CHAM_DIEM =================
-    const wsData = [];
-    const title = `PHIẾU NHẬP ĐIỂM HACKATHON - BẢNG ${track.name.toUpperCase()} - ${round.name.toUpperCase()}`;
-    const subtitle = `${event.name.toUpperCase()} | RUBRIC: v${rubric.version || 1}`;
-    const meta = `Bảng đấu: ${track.name} | Vòng thi: ${round.name} | Số đội: ${teams.length} | Số giám khảo: ${judges.length}`;
-    const instruction = `HƯỚNG DẪN: Nhập điểm từng tiêu chí (từ 0 đến Điểm tối đa) và ý kiến nhận xét chung cho từng giám khảo.`;
+      // ================= SHEET 1: FORM_CHAM_DIEM =================
+      const wsData = [];
+      const title = `PHIẾU NHẬP ĐIỂM HACKATHON - BẢNG ${track.name.toUpperCase()} - ${round.name.toUpperCase()}`;
+      const subtitle = `${event.name.toUpperCase()} | RUBRIC: ${isMultiRubric ? `${rubric.name} ` : ''}v${rubric.version || 1}`;
+      const meta = `Bảng đấu: ${track.name} | Vòng thi: ${round.name} | Số đội: ${groupTeams.length} | Số giám khảo: ${judges.length}`;
+      const instruction = `HƯỚNG DẪN: Nhập điểm từng tiêu chí từ 0 đến Điểm tối đa theo nấc 0,5 (vd. 7 hoặc 7,5) và ý kiến nhận xét chung cho từng giám khảo.`;
 
-    wsData.push([title]);
-    wsData.push([subtitle]);
-    wsData.push([meta]);
-    wsData.push([instruction]);
-    wsData.push([]); // blank row
+      wsData.push([title]);
+      wsData.push([subtitle]);
+      wsData.push([meta]);
+      wsData.push([instruction]);
+      wsData.push([]); // blank row
 
-    // Table Header Row (Row 5 - 0-indexed)
-    const headerRow = [
-      "STT",
-      "Mã Đội",
-      "Tên Đội Thi",
-      "Email Giám Khảo",
-      "Tên Giám Khảo"
-    ];
+      // Table Header Row (Row 5 - 0-indexed)
+      const headerRow = [
+        "STT",
+        "Mã Đội",
+        "Tên Đội Thi",
+        "Email Giám Khảo",
+        "Tên Giám Khảo"
+      ];
 
-    criteria.forEach(c => {
-      const weightPercent = c.weight > 1 ? c.weight : Math.round(c.weight * 100);
-      headerRow.push(`${c.code}\n(Max: ${c.maxScore}đ - ${weightPercent}%)`);
-    });
+      criteria.forEach(c => {
+        const weightPercent = c.weight > 1 ? c.weight : Math.round(c.weight * 100);
+        headerRow.push(`${c.code}\n(Max: ${c.maxScore}đ - ${weightPercent}%)`);
+      });
 
-    headerRow.push("Ý Kiến / Nhận Xét Chung");
+      headerRow.push("Ý Kiến / Nhận Xét Chung");
 
-    wsData.push(headerRow);
+      wsData.push(headerRow);
 
-    // Data rows
-    let stt = 1;
-    teams.forEach(team => {
-      // If there are judges, create a row for each judge
-      if (judges.length > 0) {
-        judges.forEach(judge => {
+      // Data rows
+      let stt = 1;
+      groupTeams.forEach(team => {
+        // If there are judges, create a row for each judge
+        if (judges.length > 0) {
+          judges.forEach(judge => {
+            const row = [
+              stt++,
+              team.name,
+              team.name,
+              judge.email || '',
+              judge.fullName || ''
+            ];
+
+            // Find existing score
+            const matchingScore = existingScores.find(s =>
+              s.teamId.toString() === team._id.toString() &&
+              s.judgeId.toString() === judge._id.toString()
+            );
+
+            criteria.forEach(c => {
+              if (matchingScore) {
+                const detail = existingDetails.find(d =>
+                  d.scoreId.toString() === matchingScore._id.toString() &&
+                  d.criterionId.toString() === c._id.toString()
+                );
+                row.push(detail && Number.isFinite(detail.scoreValue) ? detail.scoreValue : '');
+              } else {
+                row.push(''); // Empty for new entry
+              }
+            });
+
+            row.push(matchingScore ? (matchingScore.overallComment || '') : '');
+
+            wsData.push(row);
+          });
+        } else {
+          // If no judges defined yet, create team row with blank judge
           const row = [
             stt++,
             team.name,
             team.name,
-            judge.email || '',
-            judge.fullName || ''
+            '',
+            ''
           ];
-
-          // Find existing score
-          const matchingScore = existingScores.find(s =>
-            s.teamId.toString() === team._id.toString() &&
-            s.judgeId.toString() === judge._id.toString()
-          );
-
-          criteria.forEach(c => {
-            if (matchingScore) {
-              const detail = existingDetails.find(d =>
-                d.scoreId.toString() === matchingScore._id.toString() &&
-                d.criterionId.toString() === c._id.toString()
-              );
-              row.push(detail && Number.isFinite(detail.scoreValue) ? detail.scoreValue : '');
-            } else {
-              row.push(''); // Empty for new entry
-            }
-          });
-
-          row.push(matchingScore ? (matchingScore.overallComment || '') : '');
-
+          criteria.forEach(() => row.push(''));
+          row.push('');
           wsData.push(row);
-        });
-      } else {
-        // If no judges defined yet, create team row with blank judge
-        const row = [
-          stt++,
-          team.name,
-          team.name,
-          '',
-          ''
-        ];
-        criteria.forEach(() => row.push(''));
-        row.push('');
-        wsData.push(row);
-      }
-    });
+        }
+      });
 
-    const ws = XLSX.utils.aoa_to_sheet(wsData);
+      const ws = XLSX.utils.aoa_to_sheet(wsData);
 
-    // Styling & Merges
-    const totalCols = headerRow.length;
-    ws['!merges'] = [
-      { s: { r: 0, c: 0 }, e: { r: 0, c: totalCols - 1 } },
-      { s: { r: 1, c: 0 }, e: { r: 1, c: totalCols - 1 } },
-      { s: { r: 2, c: 0 }, e: { r: 2, c: totalCols - 1 } },
-      { s: { r: 3, c: 0 }, e: { r: 3, c: totalCols - 1 } },
-    ];
+      // Styling & Merges
+      const totalCols = headerRow.length;
+      ws['!merges'] = [
+        { s: { r: 0, c: 0 }, e: { r: 0, c: totalCols - 1 } },
+        { s: { r: 1, c: 0 }, e: { r: 1, c: totalCols - 1 } },
+        { s: { r: 2, c: 0 }, e: { r: 2, c: totalCols - 1 } },
+        { s: { r: 3, c: 0 }, e: { r: 3, c: totalCols - 1 } },
+      ];
 
-    // Set column widths
-    const colWidths = [
-      { wch: 6 },   // STT
-      { wch: 16 },  // Mã Đội
-      { wch: 28 },  // Tên Đội Thi
-      { wch: 26 },  // Email GK
-      { wch: 24 }   // Tên GK
-    ];
-    criteria.forEach(() => colWidths.push({ wch: 18 })); // Criteria
-    colWidths.push({ wch: 35 }); // Nhận xét
-    ws['!cols'] = colWidths;
+      // Set column widths
+      const colWidths = [
+        { wch: 6 },   // STT
+        { wch: 16 },  // Mã Đội
+        { wch: 28 },  // Tên Đội Thi
+        { wch: 26 },  // Email GK
+        { wch: 24 }   // Tên GK
+      ];
+      criteria.forEach(() => colWidths.push({ wch: 18 })); // Criteria
+      colWidths.push({ wch: 35 }); // Nhận xét
+      ws['!cols'] = colWidths;
 
-    // Apply cell formatting
-    const range = XLSX.utils.decode_range(ws['!ref']);
-    for (let R = range.s.r; R <= range.e.r; ++R) {
-      for (let C = range.s.c; C <= range.e.c; ++C) {
-        const cellRef = XLSX.utils.encode_cell({ r: R, c: C });
-        if (!ws[cellRef]) continue;
+      // Apply cell formatting
+      const range = XLSX.utils.decode_range(ws['!ref']);
+      for (let R = range.s.r; R <= range.e.r; ++R) {
+        for (let C = range.s.c; C <= range.e.c; ++C) {
+          const cellRef = XLSX.utils.encode_cell({ r: R, c: C });
+          if (!ws[cellRef]) continue;
 
-        if (R === 0) {
-          ws[cellRef].s = {
-            font: { bold: true, sz: 14, color: { rgb: "FFFFFF" } },
-            fill: { fgColor: { rgb: "F27024" } },
-            alignment: { horizontal: "center", vertical: "center" }
-          };
-        } else if (R === 1) {
-          ws[cellRef].s = {
-            font: { bold: true, sz: 11, color: { rgb: "FFFFFF" } },
-            fill: { fgColor: { rgb: "EA580C" } },
-            alignment: { horizontal: "center", vertical: "center" }
-          };
-        } else if (R === 2 || R === 3) {
-          ws[cellRef].s = {
-            font: { italic: true, sz: 9, color: { rgb: "334155" } },
-            fill: { fgColor: { rgb: "F8FAFC" } },
-            alignment: { horizontal: "center", vertical: "center" }
-          };
-        } else if (R === 5) {
-          // Table Headers
-          const isCrit = C >= 5 && C < 5 + criteria.length;
-          ws[cellRef].s = {
-            font: { bold: true, sz: 10, color: { rgb: "FFFFFF" } },
-            fill: { fgColor: { rgb: isCrit ? "F27024" : "1E293B" } },
-            alignment: { horizontal: "center", vertical: "center", wrapText: true },
-            border: {
-              top: { style: 'thin', color: { rgb: "CBD5E1" } },
-              bottom: { style: 'thin', color: { rgb: "CBD5E1" } },
-              left: { style: 'thin', color: { rgb: "CBD5E1" } },
-              right: { style: 'thin', color: { rgb: "CBD5E1" } }
-            }
-          };
-        } else if (R > 5) {
-          // Data Rows
-          const isNumCol = C === 0 || (C >= 5 && C < 5 + criteria.length);
-          ws[cellRef].s = {
-            font: { sz: 10, color: { rgb: "0F172A" } },
-            alignment: {
-              horizontal: isNumCol ? "center" : "left",
-              vertical: "center"
-            },
-            border: {
-              top: { style: 'thin', color: { rgb: "E2E8F0" } },
-              bottom: { style: 'thin', color: { rgb: "E2E8F0" } },
-              left: { style: 'thin', color: { rgb: "E2E8F0" } },
-              right: { style: 'thin', color: { rgb: "E2E8F0" } }
-            }
-          };
+          if (R === 0) {
+            ws[cellRef].s = {
+              font: { bold: true, sz: 14, color: { rgb: "FFFFFF" } },
+              fill: { fgColor: { rgb: "F27024" } },
+              alignment: { horizontal: "center", vertical: "center" }
+            };
+          } else if (R === 1) {
+            ws[cellRef].s = {
+              font: { bold: true, sz: 11, color: { rgb: "FFFFFF" } },
+              fill: { fgColor: { rgb: "EA580C" } },
+              alignment: { horizontal: "center", vertical: "center" }
+            };
+          } else if (R === 2 || R === 3) {
+            ws[cellRef].s = {
+              font: { italic: true, sz: 9, color: { rgb: "334155" } },
+              fill: { fgColor: { rgb: "F8FAFC" } },
+              alignment: { horizontal: "center", vertical: "center" }
+            };
+          } else if (R === 5) {
+            // Table Headers
+            const isCrit = C >= 5 && C < 5 + criteria.length;
+            ws[cellRef].s = {
+              font: { bold: true, sz: 10, color: { rgb: "FFFFFF" } },
+              fill: { fgColor: { rgb: isCrit ? "F27024" : "1E293B" } },
+              alignment: { horizontal: "center", vertical: "center", wrapText: true },
+              border: {
+                top: { style: 'thin', color: { rgb: "CBD5E1" } },
+                bottom: { style: 'thin', color: { rgb: "CBD5E1" } },
+                left: { style: 'thin', color: { rgb: "CBD5E1" } },
+                right: { style: 'thin', color: { rgb: "CBD5E1" } }
+              }
+            };
+          } else if (R > 5) {
+            // Data Rows
+            const isNumCol = C === 0 || (C >= 5 && C < 5 + criteria.length);
+            ws[cellRef].s = {
+              font: { sz: 10, color: { rgb: "0F172A" } },
+              alignment: {
+                horizontal: isNumCol ? "center" : "left",
+                vertical: "center"
+              },
+              border: {
+                top: { style: 'thin', color: { rgb: "E2E8F0" } },
+                bottom: { style: 'thin', color: { rgb: "E2E8F0" } },
+                left: { style: 'thin', color: { rgb: "E2E8F0" } },
+                right: { style: 'thin', color: { rgb: "E2E8F0" } }
+              }
+            };
+          }
         }
       }
+
+      // Set row heights
+      ws['!rows'] = [];
+      ws['!rows'][0] = { hpx: 28 };
+      ws['!rows'][1] = { hpx: 22 };
+      ws['!rows'][2] = { hpx: 18 };
+      ws['!rows'][3] = { hpx: 18 };
+      ws['!rows'][5] = { hpx: 32 };
+      for (let r = 6; r <= range.e.r; r++) {
+        ws['!rows'][r] = { hpx: 22 };
+      }
+
+      XLSX.utils.book_append_sheet(wb, ws, isMultiRubric ? `FORM_CHAM_DIEM_${groupIdx + 1}` : "FORM_CHAM_DIEM");
+
+      // ================= SHEET 2: DANH_SACH_TIEU_CHI =================
+      const critData = [
+        ["DANH SÁCH TIÊU CHÍ ĐÁNH GIÁ (RUBRIC)"],
+        [`Vòng thi: ${round.name} | Rubric: ${rubric.name} | Phiên bản: v${rubric.version || 1}`],
+        [],
+        ["Mã Tiêu Chí", "Tên Tiêu Chí", "Điểm Tối Đa", "Trọng Số (%)", "Mô Tả Tiêu Chí"]
+      ];
+
+      criteria.forEach(c => {
+        const weightPercent = c.weight > 1 ? c.weight : Math.round(c.weight * 100);
+        critData.push([
+          c.code,
+          c.name,
+          c.maxScore,
+          `${weightPercent}%`,
+          c.description || ''
+        ]);
+      });
+
+      const critWs = XLSX.utils.aoa_to_sheet(critData);
+      critWs['!cols'] = [{ wch: 14 }, { wch: 30 }, { wch: 14 }, { wch: 14 }, { wch: 50 }];
+      XLSX.utils.book_append_sheet(wb, critWs, isMultiRubric ? `DANH_SACH_TIEU_CHI_${groupIdx + 1}` : "DANH_SACH_TIEU_CHI");
     }
-
-    // Set row heights
-    ws['!rows'] = [];
-    ws['!rows'][0] = { hpx: 28 };
-    ws['!rows'][1] = { hpx: 22 };
-    ws['!rows'][2] = { hpx: 18 };
-    ws['!rows'][3] = { hpx: 18 };
-    ws['!rows'][5] = { hpx: 32 };
-    for (let r = 6; r <= range.e.r; r++) {
-      ws['!rows'][r] = { hpx: 22 };
-    }
-
-    XLSX.utils.book_append_sheet(wb, ws, "FORM_CHAM_DIEM");
-
-    // ================= SHEET 2: DANH_SACH_TIEU_CHI =================
-    const critData = [
-      ["DANH SÁCH TIÊU CHÍ ĐÁNH GIÁ (RUBRIC)"],
-      [`Vòng thi: ${round.name} | Phiên bản: v${rubric.version || 1}`],
-      [],
-      ["Mã Tiêu Chí", "Tên Tiêu Chí", "Điểm Tối Đa", "Trọng Số (%)", "Mô Tả Tiêu Chí"]
-    ];
-
-    criteria.forEach(c => {
-      const weightPercent = c.weight > 1 ? c.weight : Math.round(c.weight * 100);
-      critData.push([
-        c.code,
-        c.name,
-        c.maxScore,
-        `${weightPercent}%`,
-        c.description || ''
-      ]);
-    });
-
-    const critWs = XLSX.utils.aoa_to_sheet(critData);
-    critWs['!cols'] = [{ wch: 14 }, { wch: 30 }, { wch: 14 }, { wch: 14 }, { wch: 50 }];
-    XLSX.utils.book_append_sheet(wb, critWs, "DANH_SACH_TIEU_CHI");
 
     // ================= SHEET 3: DANH_SACH_GIAM_KHAO =================
     const judgeData = [
@@ -2446,58 +2482,66 @@ router.post('/import-track-scores', authenticateToken, upload.single('file'), as
 
   try {
     const workbook = XLSX.read(req.file.buffer, { type: 'buffer' });
-    const sheetName = workbook.SheetNames.find(n => n.toUpperCase().includes('FORM') || n.toUpperCase().includes('DIEM')) || workbook.SheetNames[0];
-    const sheet = workbook.Sheets[sheetName];
-    if (!sheet) {
-      return res.status(400).json({ message: 'Không tìm thấy sheet dữ liệu trong file Excel.' });
-    }
+    // The template has one FORM sheet per rubric: a final track mixes teams from several
+    // qualifying tracks, each graded with its own rubric.
+    const formSheetNames = workbook.SheetNames.filter(n => n.toUpperCase().includes('FORM') || n.toUpperCase().includes('DIEM'));
+    const sheetNames = formSheetNames.length > 0 ? formSheetNames : workbook.SheetNames.slice(0, 1);
 
-    const rawRows = XLSX.utils.sheet_to_json(sheet, { header: 1, defval: '' });
-    if (!rawRows || rawRows.length < 2) {
-      return res.status(400).json({ message: 'File Excel không có dữ liệu để import.' });
-    }
+    const parsedSheets = [];
+    for (const sheetName of sheetNames) {
+      const sheet = workbook.Sheets[sheetName];
+      if (!sheet) continue;
+      const rawRows = XLSX.utils.sheet_to_json(sheet, { header: 1, defval: '' });
+      if (!rawRows || rawRows.length < 2) continue;
 
-    // Find Header row (look for "Mã Đội" or "STT" or "_teamId" or "Tên Đội")
-    let headerRowIdx = -1;
-    for (let r = 0; r < Math.min(rawRows.length, 15); r++) {
-      const row = rawRows[r];
-      if (row.some(cell => typeof cell === 'string' && (cell.includes('Mã Đội') || cell.includes('_teamId') || cell.includes('Tên Đội Thi')))) {
-        headerRowIdx = r;
-        break;
+      // Find Header row (look for "Mã Đội" or "STT" or "_teamId" or "Tên Đội")
+      let headerRowIdx = -1;
+      for (let r = 0; r < Math.min(rawRows.length, 15); r++) {
+        const row = rawRows[r];
+        if (row.some(cell => typeof cell === 'string' && (cell.includes('Mã Đội') || cell.includes('_teamId') || cell.includes('Tên Đội Thi')))) {
+          headerRowIdx = r;
+          break;
+        }
       }
+      if (headerRowIdx === -1) continue;
+
+      const headers = rawRows[headerRowIdx].map(h => String(h || '').trim());
+      parsedSheets.push({
+        sheetName,
+        rawRows,
+        headerRowIdx,
+        headers,
+        colTeamId: headers.indexOf('_teamId'),
+        colJudgeId: headers.indexOf('_judgeId'),
+        colRubricId: headers.indexOf('_rubricId'),
+        colTrackId: headers.indexOf('_trackId'),
+        colRoundId: headers.indexOf('_roundId'),
+        colTeamCode: headers.findIndex(h => h.includes('Mã Đội')),
+        colTeamName: headers.findIndex(h => h.includes('Tên Đội')),
+        colJudgeEmail: headers.findIndex(h => h.includes('Email Giám Khảo') || h.includes('Email')),
+        colJudgeName: headers.findIndex(h => h.includes('Tên Giám Khảo')),
+        colComment: headers.findIndex(h => h.includes('Nhận Xét') || h.includes('Ý Kiến')),
+      });
     }
 
-    if (headerRowIdx === -1) {
+    if (parsedSheets.length === 0) {
       return res.status(400).json({ message: 'Không tìm thấy dòng tiêu đề bảng điểm (cần có cột Mã Đội, Tên Đội Thi, Email Giám Khảo...).' });
     }
-
-    const headers = rawRows[headerRowIdx].map(h => String(h || '').trim());
-
-    // Map column indices
-    let colTeamId = headers.indexOf('_teamId');
-    let colJudgeId = headers.indexOf('_judgeId');
-    let colRubricId = headers.indexOf('_rubricId');
-    let colTrackId = headers.indexOf('_trackId');
-    let colRoundId = headers.indexOf('_roundId');
-
-    let colTeamCode = headers.findIndex(h => h.includes('Mã Đội'));
-    let colTeamName = headers.findIndex(h => h.includes('Tên Đội'));
-    let colJudgeEmail = headers.findIndex(h => h.includes('Email Giám Khảo') || h.includes('Email'));
-    let colJudgeName = headers.findIndex(h => h.includes('Tên Giám Khảo'));
-    let colComment = headers.findIndex(h => h.includes('Nhận Xét') || h.includes('Ý Kiến'));
 
     // Resolve Round and Rubric context
     let targetRoundId = roundId;
     let targetTrackId = trackId;
     let targetRubricId = null;
 
-    // Peek first data row for hidden IDs if not provided in body
-    for (let r = headerRowIdx + 1; r < rawRows.length; r++) {
-      const row = rawRows[r];
-      if (colRoundId >= 0 && row[colRoundId] && !targetRoundId) targetRoundId = String(row[colRoundId]).trim();
-      if (colTrackId >= 0 && row[colTrackId] && !targetTrackId) targetTrackId = String(row[colTrackId]).trim();
-      if (colRubricId >= 0 && row[colRubricId] && !targetRubricId) targetRubricId = String(row[colRubricId]).trim();
-      if (targetRoundId && targetRubricId) break;
+    // Peek data rows for hidden IDs if not provided in body
+    for (const s of parsedSheets) {
+      for (let r = s.headerRowIdx + 1; r < s.rawRows.length; r++) {
+        const row = s.rawRows[r];
+        if (s.colRoundId >= 0 && row[s.colRoundId] && !targetRoundId) targetRoundId = String(row[s.colRoundId]).trim();
+        if (s.colTrackId >= 0 && row[s.colTrackId] && !targetTrackId) targetTrackId = String(row[s.colTrackId]).trim();
+        if (s.colRubricId >= 0 && row[s.colRubricId] && !targetRubricId) targetRubricId = String(row[s.colRubricId]).trim();
+        if (targetRoundId && targetRubricId) break;
+      }
     }
 
     if (!targetRoundId) {
@@ -2523,34 +2567,44 @@ router.post('/import-track-scores', authenticateToken, upload.single('file'), as
       }
     }
 
-    let rubric = targetRubricId ? await Rubric.findById(targetRubricId) : await findActiveRubric(round._id, targetTrackId);
-    if (!rubric) rubric = await Rubric.findOne({ roundId: round._id });
-    if (!rubric) {
-      return res.status(400).json({ message: 'Chưa cấu hình Rubric cho vòng thi này.' });
-    }
+    // Used only for teams that have no rubric of their own in this round
+    let fallbackRubric = targetRubricId ? await Rubric.findById(targetRubricId) : await findActiveRubric(round._id, targetTrackId);
+    if (!fallbackRubric) fallbackRubric = await Rubric.findOne({ roundId: round._id });
 
-    const criteriaList = await Criterion.find({ rubricId: rubric._id }).sort({ order: 1 });
-    if (criteriaList.length === 0) {
-      return res.status(400).json({ message: 'Rubric chưa có tiêu chí chấm điểm.' });
-    }
-
-    // Map criteria to column indices
-    const criteriaColMap = [];
-    criteriaList.forEach(crit => {
-      const cCode = crit.code.toUpperCase();
-      const colIdx = headers.findIndex((h, idx) => {
-        if (idx === colTeamCode || idx === colTeamName || idx === colJudgeEmail || idx === colJudgeName || idx === colComment) return false;
-        const cleanH = h.toUpperCase().split('\n')[0].trim();
-        return cleanH === cCode || cleanH.startsWith(cCode + ' ') || cleanH.startsWith(cCode + '(');
-      });
-      if (colIdx >= 0) {
-        criteriaColMap.push({ criterion: crit, colIdx });
+    // Each team is scored with its own rubric (it follows the team from its qualifying track)
+    const teamRubricCache = new Map();
+    const rubricForTeam = async (team) => {
+      const key = team._id.toString();
+      if (!teamRubricCache.has(key)) {
+        teamRubricCache.set(key, (await findRubricForTeam(round._id, team)) || fallbackRubric);
       }
-    });
+      return teamRubricCache.get(key);
+    };
 
-    if (criteriaColMap.length === 0) {
-      return res.status(400).json({ message: 'Không khớp được cột tiêu chí nào từ file Excel với Rubric hiện tại.' });
-    }
+    // Criteria of a rubric mapped to the columns of one sheet
+    const rubricContextCache = new Map();
+    const rubricContext = async (s, rubric) => {
+      const key = `${s.sheetName}:${rubric._id}`;
+      if (rubricContextCache.has(key)) return rubricContextCache.get(key);
+
+      const criteriaList = await Criterion.find({ rubricId: rubric._id }).sort({ order: 1 });
+      const criteriaColMap = [];
+      criteriaList.forEach(crit => {
+        const cCode = crit.code.toUpperCase();
+        const colIdx = s.headers.findIndex((h, idx) => {
+          if (idx === s.colTeamCode || idx === s.colTeamName || idx === s.colJudgeEmail || idx === s.colJudgeName || idx === s.colComment) return false;
+          const cleanH = h.toUpperCase().split('\n')[0].trim();
+          return cleanH === cCode || cleanH.startsWith(cCode + ' ') || cleanH.startsWith(cCode + '(');
+        });
+        if (colIdx >= 0) {
+          criteriaColMap.push({ criterion: crit, colIdx });
+        }
+      });
+
+      const ctx = { criteriaList, criteriaColMap };
+      rubricContextCache.set(key, ctx);
+      return ctx;
+    };
 
     // Fetch caches for Teams and Judges to optimize lookups
     const allTeams = await Team.find({ eventId: round.eventId }).lean();
@@ -2561,168 +2615,190 @@ router.post('/import-track-scores', authenticateToken, upload.single('file'), as
     let errorCount = 0;
     const errors = [];
 
-    const dataRows = rawRows.slice(headerRowIdx + 1);
+    for (const s of parsedSheets) {
+      const sheetPrefix = parsedSheets.length > 1 ? `[${s.sheetName}] ` : '';
+      const dataRows = s.rawRows.slice(s.headerRowIdx + 1);
 
-    for (let idx = 0; idx < dataRows.length; idx++) {
-      const row = dataRows[idx];
-      const rowNum = headerRowIdx + 2 + idx;
+      for (let idx = 0; idx < dataRows.length; idx++) {
+        const row = dataRows[idx];
+        const rowNum = s.headerRowIdx + 2 + idx;
 
-      // Skip completely empty row
-      if (!row || row.every(cell => String(cell || '').trim() === '')) {
-        continue;
-      }
-
-      // 1. Resolve Team
-      let team = null;
-      if (colTeamId >= 0 && row[colTeamId] && mongoose.Types.ObjectId.isValid(String(row[colTeamId]).trim())) {
-        team = allTeams.find(t => t._id.toString() === String(row[colTeamId]).trim());
-      }
-      if (!team && colTeamCode >= 0 && row[colTeamCode]) {
-        const codeVal = String(row[colTeamCode]).trim();
-        team = allTeams.find(t =>
-          t.name.toLowerCase() === codeVal.toLowerCase()
-        );
-      }
-      if (!team && colTeamName >= 0 && row[colTeamName]) {
-        const nameVal = String(row[colTeamName]).trim().toLowerCase();
-        team = allTeams.find(t => t.name.toLowerCase() === nameVal);
-      }
-
-      if (!team) {
-        errorCount++;
-        errors.push(`Dòng ${rowNum}: Không tìm thấy đội thi "${row[colTeamCode] || row[colTeamName] || 'N/A'}".`);
-        continue;
-      }
-
-      // 2. Resolve Judge
-      let judge = null;
-      if (colJudgeId >= 0 && row[colJudgeId] && mongoose.Types.ObjectId.isValid(String(row[colJudgeId]).trim())) {
-        judge = allJudges.find(j => j._id.toString() === String(row[colJudgeId]).trim());
-      }
-      if (!judge && colJudgeEmail >= 0 && row[colJudgeEmail]) {
-        const emailVal = String(row[colJudgeEmail]).trim().toLowerCase();
-        judge = allJudges.find(j => j.email && j.email.toLowerCase() === emailVal);
-      }
-      if (!judge && colJudgeName >= 0 && row[colJudgeName]) {
-        const nameVal = String(row[colJudgeName]).trim().toLowerCase();
-        judge = allJudges.find(j => j.fullName && j.fullName.toLowerCase() === nameVal);
-      }
-
-      if (!judge) {
-        errorCount++;
-        errors.push(`Dòng ${rowNum}: Không tìm thấy giám khảo "${row[colJudgeEmail] || row[colJudgeName] || 'N/A'}".`);
-        continue;
-      }
-
-      // 3. Extract and validate scores
-      let totalRawScore = 0;
-      let totalWeightedScore = 0;
-      const detailsToSave = [];
-      let hasAnyScore = false;
-      let rowScoreError = null;
-
-      for (const { criterion, colIdx } of criteriaColMap) {
-        const rawVal = row[colIdx];
-        if (rawVal !== '' && rawVal !== null && rawVal !== undefined) {
-          const numVal = Number(String(rawVal).replace(',', '.'));
-          if (isNaN(numVal)) {
-            rowScoreError = `Điểm tiêu chí ${criterion.code} không phải là số hợp lệ (${rawVal}).`;
-            break;
-          }
-          if (numVal < 0 || numVal > criterion.maxScore) {
-            rowScoreError = `Điểm tiêu chí ${criterion.code} (${numVal}) vượt quá giới hạn [0 - ${criterion.maxScore}].`;
-            break;
-          }
-
-          hasAnyScore = true;
-          const wScore = numVal * (criterion.weight / (rubric.totalWeight || 100));
-          totalRawScore += numVal;
-          totalWeightedScore += wScore;
-
-          detailsToSave.push({
-            criterionId: criterion._id,
-            scoreValue: Math.round(numVal * 100) / 100,
-            weightedScore: Math.round(wScore * 100) / 100
-          });
+        // Skip completely empty row
+        if (!row || row.every(cell => String(cell || '').trim() === '')) {
+          continue;
         }
-      }
 
-      if (rowScoreError) {
-        errorCount++;
-        errors.push(`Dòng ${rowNum} (${team.name} - ${judge.fullName}): ${rowScoreError}`);
-        continue;
-      }
+        // 1. Resolve Team
+        let team = null;
+        if (s.colTeamId >= 0 && row[s.colTeamId] && mongoose.Types.ObjectId.isValid(String(row[s.colTeamId]).trim())) {
+          team = allTeams.find(t => t._id.toString() === String(row[s.colTeamId]).trim());
+        }
+        if (!team && s.colTeamCode >= 0 && row[s.colTeamCode]) {
+          const codeVal = String(row[s.colTeamCode]).trim();
+          team = allTeams.find(t =>
+            t.name.toLowerCase() === codeVal.toLowerCase()
+          );
+        }
+        if (!team && s.colTeamName >= 0 && row[s.colTeamName]) {
+          const nameVal = String(row[s.colTeamName]).trim().toLowerCase();
+          team = allTeams.find(t => t.name.toLowerCase() === nameVal);
+        }
 
-      if (!hasAnyScore) {
-        // Skip row if no scores were input for this judge/team
-        continue;
-      }
+        if (!team) {
+          errorCount++;
+          errors.push(`${sheetPrefix}Dòng ${rowNum}: Không tìm thấy đội thi "${row[s.colTeamCode] || row[s.colTeamName] || 'N/A'}".`);
+          continue;
+        }
 
-      const overallComment = colComment >= 0 ? String(row[colComment] || '').trim() : '';
+        // 2. Resolve Judge
+        let judge = null;
+        if (s.colJudgeId >= 0 && row[s.colJudgeId] && mongoose.Types.ObjectId.isValid(String(row[s.colJudgeId]).trim())) {
+          judge = allJudges.find(j => j._id.toString() === String(row[s.colJudgeId]).trim());
+        }
+        if (!judge && s.colJudgeEmail >= 0 && row[s.colJudgeEmail]) {
+          const emailVal = String(row[s.colJudgeEmail]).trim().toLowerCase();
+          judge = allJudges.find(j => j.email && j.email.toLowerCase() === emailVal);
+        }
+        if (!judge && s.colJudgeName >= 0 && row[s.colJudgeName]) {
+          const nameVal = String(row[s.colJudgeName]).trim().toLowerCase();
+          judge = allJudges.find(j => j.fullName && j.fullName.toLowerCase() === nameVal);
+        }
 
-      // 4. Find Repo & Snapshot
-      const repo = await GithubRepository.findOne({ teamId: team._id });
-      const snapshot = await RepositorySnapshot.findOne({ teamId: team._id, roundId: round._id });
+        if (!judge) {
+          errorCount++;
+          errors.push(`${sheetPrefix}Dòng ${rowNum}: Không tìm thấy giám khảo "${row[s.colJudgeEmail] || row[s.colJudgeName] || 'N/A'}".`);
+          continue;
+        }
 
-      // 5. Upsert Score & ScoreDetail
-      let score = await Score.findOne({ teamId: team._id, roundId: round._id, judgeId: judge._id });
-      const isExisting = !!score;
+        // 3. Rubric of this team and its criteria columns in this sheet
+        const rubric = await rubricForTeam(team);
+        if (!rubric) {
+          errorCount++;
+          errors.push(`${sheetPrefix}Dòng ${rowNum} (${team.name}): Chưa cấu hình Rubric cho đội thi này ở vòng hiện tại.`);
+          continue;
+        }
+        const { criteriaList, criteriaColMap } = await rubricContext(s, rubric);
+        if (criteriaList.length === 0 || criteriaColMap.length === 0) {
+          errorCount++;
+          errors.push(`${sheetPrefix}Dòng ${rowNum} (${team.name}): Không khớp được cột tiêu chí nào với Rubric "${rubric.name}" của đội.`);
+          continue;
+        }
 
-      if (score) {
-        score.totalRawScore = Math.round(totalRawScore * 100) / 100;
-        score.totalWeightedScore = Math.round(totalWeightedScore * 100) / 100;
-        if (overallComment) score.overallComment = overallComment;
-        score.status = 'submitted';
-        score.submittedAt = new Date();
-        await score.save();
-        updatedCount++;
-      } else {
-        score = new Score({
+        // 4. Extract and validate scores
+        let totalRawScore = 0;
+        let totalWeightedScore = 0;
+        const detailsToSave = [];
+        let hasAnyScore = false;
+        let rowScoreError = null;
+
+        for (const { criterion, colIdx } of criteriaColMap) {
+          const rawVal = row[colIdx];
+          if (rawVal !== '' && rawVal !== null && rawVal !== undefined) {
+            const numVal = Number(String(rawVal).replace(',', '.'));
+            if (isNaN(numVal)) {
+              rowScoreError = `Điểm tiêu chí ${criterion.code} không phải là số hợp lệ (${rawVal}).`;
+              break;
+            }
+            if (numVal < 0 || numVal > criterion.maxScore) {
+              rowScoreError = `Điểm tiêu chí ${criterion.code} (${numVal}) vượt quá giới hạn [0 - ${criterion.maxScore}].`;
+              break;
+            }
+            if (!isOnScoreStep(numVal)) {
+              rowScoreError = `Điểm tiêu chí ${criterion.code} (${numVal}) phải theo nấc 0,5 (ví dụ 7 hoặc 7,5).`;
+              break;
+            }
+
+            hasAnyScore = true;
+            const wScore = numVal * (criterion.weight / (rubric.totalWeight || 100));
+            totalRawScore += numVal;
+            totalWeightedScore += wScore;
+
+            detailsToSave.push({
+              criterionId: criterion._id,
+              scoreValue: Math.round(numVal / SCORE_STEP) * SCORE_STEP,
+              weightedScore: Math.round(wScore * 100) / 100
+            });
+          }
+        }
+
+        if (rowScoreError) {
+          errorCount++;
+          errors.push(`${sheetPrefix}Dòng ${rowNum} (${team.name} - ${judge.fullName}): ${rowScoreError}`);
+          continue;
+        }
+
+        if (!hasAnyScore) {
+          // Skip row if no scores were input for this judge/team
+          continue;
+        }
+
+        const overallComment = s.colComment >= 0 ? String(row[s.colComment] || '').trim() : '';
+
+        // 5. Find Repo & Snapshot
+        const repo = await GithubRepository.findOne({ teamId: team._id });
+        const snapshot = await RepositorySnapshot.findOne({ teamId: team._id, roundId: round._id });
+
+        // 6. Upsert Score & ScoreDetail
+        let score = await Score.findOne({ teamId: team._id, roundId: round._id, judgeId: judge._id });
+        const isExisting = !!score;
+
+        if (score) {
+          score.rubricId = rubric._id;
+          score.totalRawScore = Math.round(totalRawScore * 100) / 100;
+          score.totalWeightedScore = totalWeightedScore; // unrounded: only the team's final score is rounded
+          if (overallComment) score.overallComment = overallComment;
+          score.status = 'submitted';
+          score.submittedAt = new Date();
+          await score.save();
+          updatedCount++;
+        } else {
+          score = new Score({
+            teamId: team._id,
+            repositoryId: repo ? repo._id : undefined,
+            repositorySnapshotId: snapshot ? snapshot._id : undefined,
+            eventId: round.eventId,
+            trackId: team.trackId || targetTrackId,
+            roundId: round._id,
+            rubricId: rubric._id,
+            judgeId: judge._id,
+            totalRawScore: Math.round(totalRawScore * 100) / 100,
+            totalWeightedScore,
+            overallComment,
+            status: 'submitted',
+            submittedAt: new Date()
+          });
+          await score.save();
+        }
+
+        // Recreate ScoreDetails
+        await ScoreDetail.deleteMany({ scoreId: score._id });
+        if (detailsToSave.length > 0) {
+          await ScoreDetail.insertMany(
+            detailsToSave.map(d => ({
+              scoreId: score._id,
+              ...d
+            }))
+          );
+        }
+
+        // Audit Log
+        await ScoreAudit.create({
+          scoreId: score._id,
           teamId: team._id,
-          repositoryId: repo ? repo._id : undefined,
-          repositorySnapshotId: snapshot ? snapshot._id : undefined,
-          eventId: round.eventId,
-          trackId: team.trackId || targetTrackId,
           roundId: round._id,
-          rubricId: rubric._id,
           judgeId: judge._id,
-          totalRawScore: Math.round(totalRawScore * 100) / 100,
-          totalWeightedScore: Math.round(totalWeightedScore * 100) / 100,
-          overallComment,
-          status: 'submitted',
-          submittedAt: new Date()
+          actorId: req.user._id,
+          actorRole: req.user.isSystemAdmin ? 'admin' : 'coordinator',
+          action: isExisting ? 'bulk_update' : 'bulk_import',
+          summary: `Import điểm hàng loạt: ${totalWeightedScore.toFixed(2)} điểm (${detailsToSave.length} tiêu chí).`,
+          reason: 'Bulk import from Excel spreadsheet'
         });
-        await score.save();
+
+        successCount++;
       }
-
-      // Recreate ScoreDetails
-      await ScoreDetail.deleteMany({ scoreId: score._id });
-      if (detailsToSave.length > 0) {
-        await ScoreDetail.insertMany(
-          detailsToSave.map(d => ({
-            scoreId: score._id,
-            ...d
-          }))
-        );
-      }
-
-      // Audit Log
-      await ScoreAudit.create({
-        scoreId: score._id,
-        teamId: team._id,
-        roundId: round._id,
-        judgeId: judge._id,
-        actorId: req.user._id,
-        actorRole: req.user.isSystemAdmin ? 'admin' : 'coordinator',
-        action: isExisting ? 'bulk_update' : 'bulk_import',
-        summary: `Import điểm hàng loạt: ${totalWeightedScore.toFixed(2)} điểm (${detailsToSave.length} tiêu chí).`,
-        reason: 'Bulk import from Excel spreadsheet'
-      });
-
-      successCount++;
     }
 
-    // 6. Broadcast Realtime Socket.IO update
+    // 7. Broadcast Realtime Socket.IO update
     try {
       const io = req.app.get('socketio') || global.io;
       if (io) {

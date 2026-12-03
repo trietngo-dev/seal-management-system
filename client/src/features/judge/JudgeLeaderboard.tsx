@@ -1,3 +1,4 @@
+import { formatFinalScore } from "../shared/scoreFormat";
 import { useState, useEffect, useCallback } from "react";
 import axios from "axios";
 import {
@@ -315,7 +316,7 @@ export default function JudgeLeaderboard() {
                       </td>
                       <td className="py-4 px-6 text-center">
                         <span className="text-primary font-black text-sm">
-                          {row.averageScore != null ? row.averageScore.toFixed(2) : "—"}
+                          {formatFinalScore(row)}
                         </span>
                       </td>
                       <td className="py-4 px-6 text-center">
