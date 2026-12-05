@@ -8,7 +8,6 @@ import {
   Scale,
   Users,
   DollarSign,
-  Download,
   Calendar,
   Clock,
   GitBranch,
@@ -714,30 +713,6 @@ export default function GuestPortal({ user }: GuestPortalProps) {
                     Điều lệ & Quy định cuộc thi
                   </span>
                 </h2>
-                <a
-                  href={`${(() => {
-                    let apiBase = import.meta.env.VITE_API_URL;
-                    if (!apiBase) {
-                      const hostname = window.location.hostname;
-                      if (
-                        hostname &&
-                        hostname !== "localhost" &&
-                        hostname !== "127.0.0.1"
-                      ) {
-                        apiBase = window.location.origin;
-                      } else {
-                        apiBase = "http://localhost:5000";
-                      }
-                    }
-                    return apiBase;
-                  })()}/THÔNG%20TIN%20VỀ%20CUỘC%20THI.pdf`}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="flex items-center gap-2 px-5 py-2.5 border border-secondary/25 bg-white hover:bg-secondary-soft rounded-xl text-sm font-semibold text-secondary transition-colors cursor-pointer"
-                >
-                  <Download size={14} />
-                  <span>Tải thể lệ (PDF)</span>
-                </a>
               </div>
 
               {/* All Rules Grid (Fully visible, no nested scrolling) */}

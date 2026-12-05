@@ -104,6 +104,9 @@ async function mapUserRoles(roles, user = null) {
       eventName: roleObj.eventId ? `${roleObj.eventId.name || 'System'} (${roleObj.eventId.semester || ''} ${roleObj.eventId.year || ''})` : 'System',
       eventStatus: roleObj.eventId?.status || null,
       role: roleName,
+      // Staff role shown as participant (finished event or another round): lets the client
+      // tell such a judge/mentor apart from a real contestant.
+      demotedFrom: roleName !== roleObj.role ? roleObj.role : (roleObj.downgradedFrom || null),
       trackId: roleObj.trackId ? (roleObj.trackId._id || roleObj.trackId) : null
     });
   }

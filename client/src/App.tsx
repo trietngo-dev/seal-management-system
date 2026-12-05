@@ -26,6 +26,7 @@ import MyAchievements from "./features/teams/MyAchievements";
 import ConfirmSurvey from "./features/teams/ConfirmSurvey";
 import Leaderboard from "./features/leaderboard/Leaderboard";
 import ProtectedRoute from "./features/auth/ProtectedRoute";
+import { expertHomePath, expertRedirectFromContestantPortal } from "./features/auth/roleHome";
 import GuestPortal from "./features/landing/GuestPortal";
 import ExpertLayout from "./features/shared/ExpertLayout";
 import ExpertDashboard from "./features/shared/ExpertDashboard";
@@ -213,9 +214,8 @@ function AppContent({
                     r.role === "admin_view" || r.role === "student_assistant",
                 ) ? (
                   <Navigate to="/admin" />
-                ) : roles.some((r: any) => r.role === "judge") ||
-                  roles.some((r: any) => r.role === "mentor") ? (
-                  <Navigate to="/expert/dashboard" />
+                ) : expertHomePath(roles) ? (
+                  <Navigate to={expertHomePath(roles)!} />
                 ) : (
                   <Navigate to="/guest-portal" />
                 )
@@ -250,7 +250,11 @@ function AppContent({
                 roles={roles}
                 allowedRoles={["participant"]}
               >
-                <GuestPortal user={user} />
+                {expertRedirectFromContestantPortal(user, roles) ? (
+                  <Navigate to={expertRedirectFromContestantPortal(user, roles)!} replace />
+                ) : (
+                  <GuestPortal user={user} />
+                )}
               </ProtectedRoute>
             }
           />

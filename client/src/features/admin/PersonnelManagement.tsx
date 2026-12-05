@@ -3,7 +3,7 @@ import { useOutletContext } from "react-router-dom";
 import axios from "axios";
 import * as XLSX from "xlsx";
 import XLSXStyle from "xlsx-js-style";
-import { BriefcaseBusiness, CheckCircle2, Download, FileSpreadsheet, Loader2, Pencil, RefreshCw, Save, ShieldCheck, Trash2, Upload, UserRoundCheck, X } from "lucide-react";
+import { BriefcaseBusiness, CheckCircle2, Download, FileSpreadsheet, Loader2, Pencil, Plus, RefreshCw, Save, ShieldCheck, Trash2, Upload, UserRoundCheck, X } from "lucide-react";
 import { toast } from "sonner";
 import { useConform } from "../shared/ModalConform";
 import CustomSelect from "../shared/CustomSelect";
@@ -468,18 +468,29 @@ export default function PersonnelManagement() {
 
       if (!converted.length) throw new Error("Không đọc được Mentor hoặc Judge từ file.");
       setFileName(file.name);
-      const hasChiefJudge = invitations.some((invitation) => ["pending", "accepted"].includes(invitation.status) && invitation.assignments?.some((assignment: any) => assignment.role === "judge" && assignment.isChiefJudge))
-        || roles.some((role) => role.role === "judge" && role.isChiefJudge);
-      setPreview(converted.map((item) => {
+      // Re-importing re-syncs everyone in the file, so the current chief judge stays checked
+      // unless the admin picks someone else in the preview.
+      const currentChiefEmail = invitations.find((invitation) =>
+        ["pending", "accepted"].includes(invitation.status)
+        && invitation.accountStatus !== "revoked"
+        && invitation.assignments?.some((assignment: any) => assignment.role === "judge" && assignment.isChiefJudge),
+      )?.email || roles.find((role) => role.role === "judge" && role.isChiefJudge)?.userId?.email?.toLowerCase();
+      let chiefMarked = false;
+      const nextPreview = converted.map((item) => {
         const existing = invitations.find((invitation) => invitation.email === item.email);
+        const isChiefJudge = !chiefMarked && item.role === "judge" && Boolean(currentChiefEmail) && item.email === currentChiefEmail;
+        if (isChiefJudge) chiefMarked = true;
         return {
           ...item,
+          isChiefJudge,
           existingStatus: existing?.status,
           existingInvitationId: existing?._id,
         };
-      }).filter((item) => !item.existingStatus || (!hasChiefJudge && item.role === "judge" && item.existingStatus !== "rejected")));
+      });
+      setPreview(nextPreview);
       setIsPreviewConfirmed(false);
-      toast.success(`Đã chuyển đổi ${converted.length} phân công nhân sự.`);
+      const updatedCount = new Set(nextPreview.filter((item) => item.existingInvitationId).map((item) => item.email)).size;
+      toast.success(`Đã chuyển đổi ${converted.length} phân công nhân sự${updatedCount ? ` (${updatedCount} nhân sự đã có sẽ được cập nhật theo file)` : ""}.`);
     } catch (error: any) {
       setFileName("");
       setPreview([]);
@@ -488,13 +499,11 @@ export default function PersonnelManagement() {
     }
   };
 
-  const shouldProcessPreviewRow = (item: PersonnelRow) => !item.existingStatus || Boolean(item.isChiefJudge);
-
   const stats = useMemo(() => ({
     judges: roles.filter((item) => item.role === "judge").length,
     mentors: roles.filter((item) => item.role === "mentor").length,
-    acceptedPreview: preview.filter((item) => shouldProcessPreviewRow(item) && item.email && item.password.length >= 6).length,
-    invalidPreview: preview.filter((item) => shouldProcessPreviewRow(item) && (!item.email || item.password.length < 6)).length,
+    acceptedPreview: preview.filter((item) => item.email && item.password.length >= 6).length,
+    invalidPreview: preview.filter((item) => !item.email || item.password.length < 6).length,
   }), [roles, preview]);
 
   const visiblePreview = preview
@@ -510,7 +519,7 @@ export default function PersonnelManagement() {
 
   const confirmConvertedPersonnel = async () => {
     const invalidRows = preview.filter(
-      (item) => shouldProcessPreviewRow(item) && (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(item.email) || item.password.length < 6),
+      (item) => !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(item.email) || item.password.length < 6,
     );
     if (invalidRows.length > 0) {
       toast.error(`Còn ${invalidRows.length} dòng có email hoặc mật khẩu không hợp lệ.`);
@@ -521,35 +530,29 @@ export default function PersonnelManagement() {
       toast.error("Vui lòng chọn một cuộc thi hợp lệ trước khi nhập danh sách.");
       return;
     }
-    const personnelToImport = preview.filter((item) => !item.existingStatus);
-    const existingChiefJudge = preview.find((item) => item.existingInvitationId && item.isChiefJudge);
-    if (!personnelToImport.length && !existingChiefJudge) {
-      toast.info("Không có nhân sự mới hoặc Chủ tịch Hội đồng cần cập nhật.");
-      return;
+    if (preview.some((item) => item.existingInvitationId)) {
+      const confirmed = await conform({
+        title: "Cập nhật nhân sự theo file mới",
+        message: "Nhân sự đã có trong danh sách sẽ được cập nhật phân công (vòng, track, Chủ tịch Hội đồng), họ tên và mật khẩu theo file này. Nhân sự không có trong file được giữ nguyên.",
+        conformText: "Cập nhật",
+        cancelText: "Hủy",
+        variant: "warning",
+      });
+      if (!confirmed) return;
     }
     try {
       setIsImportingPersonnel(true);
-      let successMessage = "Đã cập nhật danh sách nhân sự.";
-      if (existingChiefJudge) {
-        const chiefResponse = await axios.put(
-          `http://localhost:5000/api/personnel-invitations/${existingChiefJudge.existingInvitationId}/chief-judge`,
-          {},
-          { headers: { Authorization: `Bearer ${token}` } },
-        );
-        successMessage = chiefResponse.data.message || successMessage;
-      }
-      if (personnelToImport.length) {
-        const response = await axios.post(
-          `http://localhost:5000/api/personnel-invitations/event/${currentEventId}/import`,
-          { personnel: personnelToImport },
-          { headers: { Authorization: `Bearer ${token}` } },
-        );
-        successMessage = response.data.message || successMessage;
-      }
+      const response = await axios.post(
+        `http://localhost:5000/api/personnel-invitations/event/${currentEventId}/import`,
+        { personnel: preview },
+        { headers: { Authorization: `Bearer ${token}` } },
+      );
       setPreview([]);
       setFileName("");
       setIsPreviewConfirmed(false);
-      toast.success(successMessage);
+      toast.success(response.data.message || "Đã cập nhật danh sách nhân sự.");
+      const importErrors: string[] = response.data.errors || [];
+      if (importErrors.length) toast.warning(importErrors.join(" · "));
       await loadPersonnelData(selectedEventId);
     } catch (error: any) {
       toast.error(error.response?.data?.message || "Không thể nhập danh sách nhân sự.");
@@ -695,40 +698,117 @@ export default function PersonnelManagement() {
     });
   };
 
-  const toggleDraftRole = (role: "judge" | "mentor") => {
+  const findRoundByName = (roundName: string) =>
+    rounds.find((round: any) => round.name.trim().toLowerCase() === String(roundName || "").trim().toLowerCase());
+  const tracksOfRound = (round: any) =>
+    round ? tracks.filter((track: any) => String(track.roundId) === String(round._id)) : [];
+  const assignmentLabel = (item: any) =>
+    `${item.role === "judge" ? "Judge" : "Mentor"}${item.roundName ? ` · ${item.roundName}` : ""}${item.trackName ? ` · ${item.trackName}` : ""}`;
+
+  const updateDraftAssignment = (index: number, patch: Record<string, any>) => {
+    setPersonnelDraft((current: any) => ({
+      ...current,
+      assignments: current.assignments.map((item: any, itemIndex: number) => (itemIndex === index ? { ...item, ...patch } : item)),
+    }));
+  };
+
+  const addDraftAssignment = (role: "judge" | "mentor") => {
     setPersonnelDraft((current: any) => {
       const assignments = current.assignments || [];
-      const hasRole = assignments.some((item: any) => item.role === role);
+      const isChiefJudge = role === "judge" && assignments.some((item: any) => item.role === "judge" && item.isChiefJudge);
       return {
         ...current,
-        assignments: hasRole
-          ? assignments.filter((item: any) => item.role !== role)
-          : [...assignments, { role, isChiefJudge: false, roundName: role === "mentor" ? "Tất cả các vòng" : "", trackName: "", note: "" }],
+        assignments: [...assignments, { role, isChiefJudge, roundName: role === "mentor" ? "Tất cả các vòng" : "", trackName: "", note: "" }],
       };
     });
   };
 
-  const savePersonnelDetails = async (invitationId: string) => {
-    if (!personnelDraft?.assignments?.length) {
-      toast.error("Nhân sự phải có ít nhất một vai trò.");
+  const removeDraftAssignment = (index: number) => {
+    setPersonnelDraft((current: any) => ({
+      ...current,
+      assignments: current.assignments.filter((_item: any, itemIndex: number) => itemIndex !== index),
+    }));
+  };
+
+  const changeDraftRound = (index: number, roundId: string) => {
+    const round = rounds.find((item: any) => String(item._id) === roundId);
+    const roundTracks = tracksOfRound(round);
+    updateDraftAssignment(index, {
+      roundName: round?.name || "",
+      trackName: roundTracks.length === 1 ? roundTracks[0].name : "",
+    });
+  };
+
+  const changeDraftTrack = (index: number, trackId: string, role: "judge" | "mentor") => {
+    const track = tracks.find((item: any) => String(item._id) === trackId);
+    if (!track) {
+      updateDraftAssignment(index, role === "mentor" ? { trackName: "", roundName: "Tất cả các vòng" } : { trackName: "" });
       return;
+    }
+    const round = rounds.find((item: any) => String(item._id) === String(track.roundId));
+    updateDraftAssignment(index, { trackName: track.name, ...(round ? { roundName: round.name } : {}) });
+  };
+
+  const saveAssignments = async (invitationId: string, payload: { email: string; password: string; assignments: any[] }) => {
+    if (!payload.assignments?.length) {
+      toast.error("Nhân sự phải có ít nhất một phân công. Dùng \"Xóa nhân sự\" nếu muốn gỡ hẳn nhân sự này.");
+      return false;
+    }
+    if (payload.assignments.some((item: any) => item.role === "judge" && !item.roundName)) {
+      toast.error("Vui lòng chọn vòng thi cho mọi phân công Giám khảo.");
+      return false;
+    }
+    const keys = payload.assignments.map((item: any) =>
+      `${item.role}|${String(item.roundName || "").trim().toLowerCase()}|${String(item.trackName || "").trim().toLowerCase()}`);
+    if (new Set(keys).size !== keys.length) {
+      toast.error("Có phân công bị trùng (cùng vai trò, vòng và track).");
+      return false;
     }
     try {
       setIsAccountActionLoading(true);
       const response = await axios.put(
         `http://localhost:5000/api/personnel-invitations/${invitationId}/details`,
-        personnelDraft,
+        payload,
         { headers: { Authorization: `Bearer ${token}` } },
       );
       toast.success(response.data.message || "Đã cập nhật nhân sự.");
-      setEditingPersonnelId(null);
-      setPersonnelDraft(null);
       await loadPersonnelData(selectedEventId);
+      return true;
     } catch (error: any) {
       toast.error(error.response?.data?.message || "Không thể cập nhật nhân sự.");
+      return false;
     } finally {
       setIsAccountActionLoading(false);
     }
+  };
+
+  const savePersonnelDetails = async (invitationId: string) => {
+    const saved = await saveAssignments(invitationId, personnelDraft);
+    if (saved) {
+      setEditingPersonnelId(null);
+      setPersonnelDraft(null);
+    }
+  };
+
+  const removeInvitationAssignment = async (invitation: any, assignmentIndex: number) => {
+    const assignments = invitation.assignments || [];
+    if (assignments.length <= 1) {
+      toast.error("Đây là phân công duy nhất của nhân sự. Dùng \"Xóa nhân sự\" nếu muốn gỡ hẳn nhân sự này.");
+      return;
+    }
+    const confirmed = await conform({
+      title: "Gỡ phân công",
+      message: `Gỡ phân công "${assignmentLabel(assignments[assignmentIndex])}" của ${invitation.fullName}? Quyền tương ứng trong sự kiện sẽ bị thu hồi.`,
+      conformText: "Gỡ phân công",
+      cancelText: "Hủy",
+      variant: "danger",
+    });
+    if (!confirmed) return;
+    await saveAssignments(invitation._id, {
+      email: invitation.email,
+      password: "",
+      assignments: assignments.filter((_item: any, index: number) => index !== assignmentIndex),
+    });
   };
 
   if (loading) {
@@ -802,7 +882,7 @@ export default function PersonnelManagement() {
               <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
                 <div>
                   <h2 className="flex items-center gap-2 text-sm font-bold"><FileSpreadsheet size={18} className="text-primary" /> Chuyển đổi Master Sheet</h2>
-                  <p className="mt-1 text-xs text-slate-500">Tải form mẫu đã được thiết lập theo vòng thi & track hoặc import file Master Sheet đã điền.</p>
+                  <p className="mt-1 text-xs text-slate-500">Tải form mẫu đã được thiết lập theo vòng thi & track hoặc import file Master Sheet đã điền. Import lại file sẽ cập nhật phân công của nhân sự đã có theo file mới.</p>
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
                   <button
@@ -861,7 +941,7 @@ export default function PersonnelManagement() {
                   <thead className="bg-slate-50 text-[12px] uppercase tracking-wider text-slate-500"><tr><th className="p-3">Họ tên</th><th className="p-3">Email / tài khoản</th><th className="p-3">Mật khẩu</th><th className="p-3">Vai trò</th><th className="p-3">Vòng/Track</th><th className="p-3">Kiểm tra</th></tr></thead>
                   <tbody className="divide-y divide-slate-100">
                     {visiblePreview.map(({ item, index }) => (
-                      <tr key={`${item.email}-${item.role}-${index}`}><td className="p-3 font-semibold" title={item.fullName}>{item.fullName}</td><td className="p-3 font-mono text-slate-600" title={item.email}><span className="block overflow-hidden text-ellipsis whitespace-nowrap">{item.email || "Thiếu email"}</span></td><td className="p-3 font-mono text-slate-600"><span className="block whitespace-nowrap">{item.password || "Thiếu mật khẩu"}</span></td><td className="p-3"><div className="flex flex-col items-start gap-2"><span className="rounded-md bg-primary/10 px-2 py-1 font-bold text-primary">{item.role.toUpperCase()}</span>{item.role === "judge" && <label className="inline-flex cursor-pointer items-center gap-2 text-[10px] font-bold text-slate-600"><input type="checkbox" checked={item.isChiefJudge} onChange={(event) => updateChiefJudge(index, event.target.checked)} className="h-4 w-4 rounded-sm border-slate-300 accent-primary focus:ring-2 focus:ring-[#F27024]/30" />Chủ tịch Hội đồng</label>}</div></td><td className="p-3 leading-snug text-slate-500">{item.role === "mentor" ? <span>Chọn Track sau khi import</span> : <>{item.roundName}{item.trackName ? ` · ${item.trackName}` : ""}</>}</td><td className="p-3">{item.email && item.password.length >= 6 ? <CheckCircle2 size={16} className="text-emerald-600" /> : <span className="text-rose-600">Thiếu thông tin</span>}</td></tr>
+                      <tr key={`${item.email}-${item.role}-${index}`}><td className="p-3 font-semibold" title={item.fullName}><span className="block truncate">{item.fullName}</span><span className={`mt-1 inline-flex rounded-md px-1.5 py-0.5 text-[10px] font-bold ${item.existingInvitationId ? "bg-amber-50 text-amber-700" : "bg-emerald-50 text-emerald-700"}`}>{item.existingInvitationId ? "Cập nhật theo file" : "Mới"}</span></td><td className="p-3 font-mono text-slate-600" title={item.email}><span className="block overflow-hidden text-ellipsis whitespace-nowrap">{item.email || "Thiếu email"}</span></td><td className="p-3 font-mono text-slate-600"><span className="block whitespace-nowrap">{item.password || "Thiếu mật khẩu"}</span></td><td className="p-3"><div className="flex flex-col items-start gap-2"><span className="rounded-md bg-primary/10 px-2 py-1 font-bold text-primary">{item.role.toUpperCase()}</span>{item.role === "judge" && <label className="inline-flex cursor-pointer items-center gap-2 text-[10px] font-bold text-slate-600"><input type="checkbox" checked={item.isChiefJudge} onChange={(event) => updateChiefJudge(index, event.target.checked)} className="h-4 w-4 rounded-sm border-slate-300 accent-primary focus:ring-2 focus:ring-[#F27024]/30" />Chủ tịch Hội đồng</label>}</div></td><td className="p-3 leading-snug text-slate-500">{item.role === "mentor" ? <span>Chọn Track sau khi import</span> : <>{item.roundName}{item.trackName ? ` · ${item.trackName}` : ""}</>}</td><td className="p-3">{item.email && item.password.length >= 6 ? <CheckCircle2 size={16} className="text-emerald-600" /> : <span className="text-rose-600">Thiếu thông tin</span>}</td></tr>
                     ))}
                   </tbody>
                 </table>
@@ -909,43 +989,51 @@ export default function PersonnelManagement() {
                         </div>
                         <div className="mt-4 flex flex-wrap items-end gap-3 rounded-xl border border-slate-200 bg-slate-50/80 p-3">
                           {invitation.assignments?.map((item: any, assignIndex: number) => {
-                            const roundObj = rounds.find((r) => r.name.trim().toLowerCase() === (item.roundName || "").trim().toLowerCase());
+                            const roundObj = findRoundByName(item.roundName);
                             const isFinalRound = (roundObj && roundObj.advanceTopN === 0) || String(item.roundName || "").toLowerCase().includes("chung kết");
-                            if (isFinalRound) {
-                              return (
-                                <div key={assignIndex} className="block w-full min-w-56 flex-1 sm:max-w-72">
-                                  <span className="mb-1.5 block text-[10px] font-extrabold uppercase tracking-wider text-slate-500">
-                                    Track ({item.role.toUpperCase()}{item.roundName ? ` · ${item.roundName}` : ""})
-                                  </span>
-                                  <div className="rounded-xl border border-slate-200 bg-white px-3 py-2.5 text-xs font-bold text-slate-700 shadow-xs">
-                                    Bảng Chung Kết
-                                  </div>
-                                </div>
-                              );
-                            }
-
-                            const roundTracks = roundObj ? tracks.filter((t) => String(t.roundId) === String(roundObj._id)) : tracks;
+                            const roundTracks = tracksOfRound(roundObj);
                             const availableTracks = roundTracks.length > 0 ? roundTracks : tracks;
                             const matchedTrackId = availableTracks.find((t) => t.name.trim().toLowerCase() === (item.trackName || "").trim().toLowerCase())?._id || "";
                             return (
-                              <label key={assignIndex} className="block w-full min-w-56 flex-1 sm:max-w-72">
-                                <span className="mb-1.5 block text-[10px] font-extrabold uppercase tracking-wider text-slate-500">
-                                  Track ({item.role.toUpperCase()}{item.roundName ? ` · ${item.roundName}` : ""})
-                                </span>
-                                <select
-                                  value={matchedTrackId}
-                                  disabled={isAccountActionLoading}
-                                  onChange={(event) => updateInvitationAssignmentTrack(invitation._id, assignIndex, event.target.value)}
-                                  className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2.5 text-xs font-bold text-slate-800 shadow-xs transition-colors hover:border-orange-300 focus:border-primary focus:outline-hidden focus:ring-4 focus:ring-[#F27024]/15 disabled:cursor-not-allowed disabled:opacity-50"
-                                >
-                                  <option value="">Chọn track ({item.role})</option>
-                                  {availableTracks.map((track) => (
-                                    <option key={track._id} value={track._id}>
-                                      {track.name}
-                                    </option>
-                                  ))}
-                                </select>
-                              </label>
+                              <div key={assignIndex} className="block w-full min-w-56 flex-1 sm:max-w-72">
+                                <div className="mb-1.5 flex items-center justify-between gap-2">
+                                  <span className="block text-[10px] font-extrabold uppercase tracking-wider text-slate-500">
+                                    Track ({item.role.toUpperCase()}{item.roundName ? ` · ${item.roundName}` : ""})
+                                  </span>
+                                  {!readOnly && (
+                                    <button
+                                      type="button"
+                                      disabled={isAccountActionLoading}
+                                      onClick={() => removeInvitationAssignment(invitation, assignIndex)}
+                                      aria-label={`Gỡ phân công ${assignmentLabel(item)} của ${invitation.fullName}`}
+                                      title="Gỡ phân công này"
+                                      className="inline-flex shrink-0 items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] font-bold text-rose-600 transition-colors hover:bg-rose-50 focus:outline-hidden focus:ring-2 focus:ring-rose-300 disabled:cursor-not-allowed disabled:opacity-50"
+                                    >
+                                      <X size={12} aria-hidden="true" />Gỡ
+                                    </button>
+                                  )}
+                                </div>
+                                {isFinalRound ? (
+                                  <div className="rounded-xl border border-slate-200 bg-white px-3 py-2.5 text-xs font-bold text-slate-700 shadow-xs">
+                                    {item.trackName || "Bảng Chung Kết"}
+                                  </div>
+                                ) : (
+                                  <select
+                                    value={matchedTrackId}
+                                    disabled={isAccountActionLoading || readOnly}
+                                    aria-label={`Track của phân công ${assignmentLabel(item)}`}
+                                    onChange={(event) => updateInvitationAssignmentTrack(invitation._id, assignIndex, event.target.value)}
+                                    className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2.5 text-xs font-bold text-slate-800 shadow-xs transition-colors hover:border-orange-300 focus:border-primary focus:outline-hidden focus:ring-4 focus:ring-[#F27024]/15 disabled:cursor-not-allowed disabled:opacity-50"
+                                  >
+                                    <option value="">Chọn track ({item.role})</option>
+                                    {availableTracks.map((track) => (
+                                      <option key={track._id} value={track._id}>
+                                        {track.name}
+                                      </option>
+                                    ))}
+                                  </select>
+                                )}
+                              </div>
                             );
                           })}
                         </div>
@@ -958,9 +1046,64 @@ export default function PersonnelManagement() {
                               <input type="password" value={personnelDraft.password} placeholder="Để trống nếu không đổi" onChange={(event) => setPersonnelDraft((current: any) => ({ ...current, password: event.target.value }))} className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono font-normal focus:outline-hidden focus:ring-2 focus:ring-[#F27024]/30" />
                             </label>
                             <fieldset className="sm:col-span-2">
-                              <legend className="text-xs font-bold text-slate-600">Vai trò</legend>
-                              <div className="mt-2 flex gap-4">
-                                {(["judge", "mentor"] as const).map((role) => <label key={role} className="inline-flex items-center gap-2 text-xs font-semibold text-slate-700"><input type="checkbox" checked={personnelDraft.assignments.some((item: any) => item.role === role)} onChange={() => toggleDraftRole(role)} className="h-4 w-4 rounded-sm border-slate-300 accent-primary" />{role === "judge" ? "Judge" : "Mentor"}</label>)}
+                              <legend className="text-xs font-bold text-slate-600">Phân công</legend>
+                              <div className="mt-2 space-y-2">
+                                {personnelDraft.assignments.map((item: any, draftIndex: number) => {
+                                  const draftRound = findRoundByName(item.roundName);
+                                  const draftTrackOptions = item.role === "judge" ? tracksOfRound(draftRound) : tracks;
+                                  const draftTrackId = draftTrackOptions.find((t: any) => t.name.trim().toLowerCase() === String(item.trackName || "").trim().toLowerCase())?._id || "";
+                                  return (
+                                    <div key={draftIndex} className="flex flex-wrap items-center gap-2 rounded-lg border border-slate-200 bg-white p-2">
+                                      <span className={`rounded-md px-2 py-1 text-[10px] font-extrabold uppercase ${item.role === "judge" ? "bg-blue-50 text-blue-700" : "bg-orange-50 text-orange-700"}`}>
+                                        {item.role}{item.isChiefJudge ? " · Chủ tịch HĐ" : ""}
+                                      </span>
+                                      {item.role === "judge" && (
+                                        <select
+                                          value={draftRound?._id || ""}
+                                          onChange={(event) => changeDraftRound(draftIndex, event.target.value)}
+                                          aria-label="Vòng thi"
+                                          className="min-w-40 flex-1 rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-xs font-semibold text-slate-700 focus:outline-hidden focus:ring-2 focus:ring-[#F27024]/30"
+                                        >
+                                          <option value="">Chọn vòng thi</option>
+                                          {rounds.map((round: any) => <option key={round._id} value={round._id}>{round.name}</option>)}
+                                        </select>
+                                      )}
+                                      <select
+                                        value={draftTrackId}
+                                        onChange={(event) => changeDraftTrack(draftIndex, event.target.value, item.role)}
+                                        disabled={item.role === "judge" && !draftRound}
+                                        aria-label="Track"
+                                        className="min-w-40 flex-1 rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-xs font-semibold text-slate-700 focus:outline-hidden focus:ring-2 focus:ring-[#F27024]/30 disabled:opacity-50"
+                                      >
+                                        <option value="">{item.role === "mentor" ? "Chưa chọn track" : "Chọn track"}</option>
+                                        {draftTrackOptions.map((track: any) => <option key={track._id} value={track._id}>{track.name}</option>)}
+                                      </select>
+                                      <button
+                                        type="button"
+                                        onClick={() => removeDraftAssignment(draftIndex)}
+                                        aria-label={`Gỡ phân công ${assignmentLabel(item)}`}
+                                        className="inline-flex items-center gap-1 rounded-lg border border-rose-200 bg-rose-50 px-2 py-1.5 text-[10px] font-bold text-rose-700 hover:bg-rose-100 focus:outline-hidden focus:ring-2 focus:ring-rose-300"
+                                      >
+                                        <Trash2 size={12} aria-hidden="true" />Gỡ
+                                      </button>
+                                    </div>
+                                  );
+                                })}
+                                {personnelDraft.assignments.length === 0 && (
+                                  <p className="text-[11px] text-rose-600">Nhân sự cần ít nhất một phân công.</p>
+                                )}
+                                <div className="flex flex-wrap gap-2">
+                                  {(["judge", "mentor"] as const).map((role) => (
+                                    <button
+                                      key={role}
+                                      type="button"
+                                      onClick={() => addDraftAssignment(role)}
+                                      className="inline-flex items-center gap-1 rounded-lg border border-dashed border-slate-300 bg-white px-3 py-1.5 text-[11px] font-bold text-slate-600 hover:border-primary hover:text-primary focus:outline-hidden focus:ring-2 focus:ring-[#F27024]/30"
+                                    >
+                                      <Plus size={12} aria-hidden="true" />Thêm {role === "judge" ? "Giám khảo" : "Mentor"}
+                                    </button>
+                                  ))}
+                                </div>
                               </div>
                             </fieldset>
                             <div className="flex gap-2 sm:col-span-2">

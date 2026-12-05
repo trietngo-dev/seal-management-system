@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { useNavigate, Link } from 'react-router-dom';
+import { expertHomePath } from './roleHome';
 import axios from 'axios';
 import { toast } from 'sonner';
 import { Eye, EyeOff } from 'lucide-react';
@@ -194,7 +195,8 @@ export default function Login({ onLoginSuccess }: LoginProps) {
   const [loading, setLoading] = useState(false);
   const navigate = useNavigate();
   const [redirectTarget, setRedirectTarget] = useState<string>(() => {
-    return sessionStorage.getItem('login_redirect_target') || '/guest-portal';
+    // "/" picks the home page from the account's roles (admin, judge/mentor or contestant portal)
+    return sessionStorage.getItem('login_redirect_target') || '/';
   });
 
   const handleSuccessRedirect = (target: string) => {
@@ -349,7 +351,7 @@ export default function Login({ onLoginSuccess }: LoginProps) {
           if (user.isSystemAdmin || (roles && roles.some((r: any) => r.role === 'admin_view'))) {
             navigate('/admin');
           } else if (roles && roles.some((r: any) => r.role === 'judge')) {
-            navigate('/grading');
+            navigate(expertHomePath(roles) || '/');
           } else {
             handleSuccessRedirect(redirectTarget);
           }
@@ -380,7 +382,7 @@ export default function Login({ onLoginSuccess }: LoginProps) {
                 if (user.isSystemAdmin || (roles && roles.some((r: any) => r.role === 'admin_view'))) {
                   navigate('/admin');
                 } else if (roles && roles.some((r: any) => r.role === 'judge')) {
-                  navigate('/grading');
+                  navigate(expertHomePath(roles) || '/');
                 } else {
                   handleSuccessRedirect(redirectTarget);
                 }
@@ -440,7 +442,7 @@ export default function Login({ onLoginSuccess }: LoginProps) {
             if (user.isSystemAdmin || (roles && roles.some((r: any) => r.role === 'admin_view'))) {
               navigate('/admin');
             } else if (roles && roles.some((r: any) => r.role === 'judge')) {
-              navigate('/grading');
+              navigate(expertHomePath(roles) || '/');
             } else {
               handleSuccessRedirect(redirectTarget);
             }
@@ -470,7 +472,7 @@ export default function Login({ onLoginSuccess }: LoginProps) {
                   if (user.isSystemAdmin || (roles && roles.some((r: any) => r.role === 'admin_view'))) {
                     navigate('/admin');
                   } else if (roles && roles.some((r: any) => r.role === 'judge')) {
-                    navigate('/grading');
+                    navigate(expertHomePath(roles) || '/');
                   } else {
                     handleSuccessRedirect(redirectTarget);
                   }
@@ -569,7 +571,7 @@ export default function Login({ onLoginSuccess }: LoginProps) {
       if (user.isSystemAdmin) {
         navigate('/admin');
       } else if (roles && roles.some((r: any) => r.role === 'judge')) {
-        navigate('/grading');
+        navigate(expertHomePath(roles) || '/');
       } else {
         handleSuccessRedirect(redirectTarget);
       }
@@ -643,7 +645,7 @@ export default function Login({ onLoginSuccess }: LoginProps) {
         if (user.isSystemAdmin || roles.some((r: any) => r.role === 'admin_view')) {
           navigate('/admin');
         } else if (roles.some((r: any) => r.role === 'judge')) {
-          navigate('/grading');
+          navigate(expertHomePath(roles) || '/');
         } else {
           handleSuccessRedirect(redirectTarget);
         }
@@ -677,7 +679,7 @@ export default function Login({ onLoginSuccess }: LoginProps) {
             if (user.isSystemAdmin || (roles && roles.some((r: any) => r.role === 'admin_view'))) {
               navigate('/admin');
             } else if (roles && roles.some((r: any) => r.role === 'judge')) {
-              navigate('/grading');
+              navigate(expertHomePath(roles) || '/');
             } else {
               handleSuccessRedirect(redirectTarget);
             }
