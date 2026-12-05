@@ -143,6 +143,26 @@ async function provisionInvitation(invitation, actorId, suppliedPassword = '') {
   return invitation;
 }
 
+/**
+ * Deactivate the judge/mentor roles a provisioned invitation granted, so provisionInvitation
+ * can re-create exactly the roles its current assignments describe (removed ones stay removed).
+ */
+async function clearProvisionedRoles(invitation) {
+  if (!invitation.userId) return;
+  await EventRole.updateMany(
+    { userId: invitation.userId, eventId: invitation.eventId, role: { $in: ['judge', 'mentor'] } },
+    { $set: { status: 'removed' } },
+  );
+}
+
+const plainAssignment = (item) => ({
+  role: item.role,
+  isChiefJudge: item.role === 'judge' && Boolean(item.isChiefJudge),
+  roundName: String(item.roundName || '').trim(),
+  trackName: String(item.trackName || '').trim(),
+  note: String(item.note || '').trim(),
+});
+
 async function revokeInvitation(invitation) {
   if (!invitation.userId) throw new Error('Nhân sự chưa được cấp tài khoản.');
   await EventRole.updateMany(
@@ -219,12 +239,15 @@ router.post('/event/:eventId/import', authenticateToken, async (req, res) => {
     if (chiefJudgeEmails.length > 1) {
       return res.status(422).json({ message: 'Mỗi sự kiện chỉ được chọn một Chủ tịch Hội đồng.' });
     }
-    if (chiefJudgeEmails.length === 1) {
-      const [chiefJudgeEmail] = chiefJudgeEmails;
+    const chiefJudgeEmail = chiefJudgeEmails[0] || '';
+    if (chiefJudgeEmail) {
+      // People listed in the file are re-synced from it, so only a chief judge outside the file conflicts.
+      const fileEmails = [...new Set(personnel.map((row) => String(row.email || '').trim().toLowerCase()))];
       const existingChiefInvitation = await PersonnelInvitation.findOne({
         eventId: event._id,
-        email: { $ne: chiefJudgeEmail },
+        email: { $nin: fileEmails },
         status: { $in: ['pending', 'accepted'] },
+        accountStatus: { $ne: 'revoked' },
         assignments: { $elemMatch: { role: 'judge', isChiefJudge: true } },
       });
       const existingChiefRole = await EventRole.findOne({
@@ -233,7 +256,7 @@ router.post('/event/:eventId/import', authenticateToken, async (req, res) => {
         isChiefJudge: true,
         status: 'active',
       }).populate('userId', 'email');
-      if (existingChiefInvitation || (existingChiefRole && existingChiefRole.userId?.email !== chiefJudgeEmail)) {
+      if (existingChiefInvitation || (existingChiefRole && !fileEmails.includes(existingChiefRole.userId?.email))) {
         return res.status(409).json({ message: 'Sự kiện đã có một Chủ tịch Hội đồng khác.' });
       }
     }
@@ -280,11 +303,48 @@ router.post('/event/:eventId/import', authenticateToken, async (req, res) => {
       });
     }
 
+    // The chief judge goes last, after everyone the file demotes has lost the title.
+    const people = [...grouped.values()].sort(
+      (a, b) => Number(a.email === chiefJudgeEmail) - Number(b.email === chiefJudgeEmail),
+    );
     const results = [];
-    for (const person of grouped.values()) {
+    const errors = [];
+    let created = 0;
+    let updated = 0;
+    for (const person of people) {
+      if (person.email === chiefJudgeEmail) {
+        person.assignments.forEach((assignment) => {
+          if (assignment.role === 'judge') assignment.isChiefJudge = true;
+        });
+      }
       const existing = await PersonnelInvitation.findOne({ eventId: event._id, email: person.email });
       if (existing) {
-        results.push({ email: person.email, status: existing.status, skipped: true });
+        try {
+          // The file is the source of truth for judges. It carries no mentor track, so a mentor
+          // track already chosen in the app is kept.
+          const keptMentorAssignments = person.assignments.some((item) => item.role === 'mentor')
+            ? existing.assignments.filter((item) => item.role === 'mentor' && item.trackName).map(plainAssignment)
+            : [];
+          existing.fullName = person.fullName;
+          existing.unit = person.unit;
+          existing.assignments = keptMentorAssignments.length
+            ? [...person.assignments.filter((item) => item.role !== 'mentor'), ...keptMentorAssignments]
+            : person.assignments;
+          existing.status = 'accepted';
+          if (existing.accountStatus === 'revoked') {
+            // A revoked account keeps no access; the new assignments apply when it is granted again.
+            await existing.save();
+          } else {
+            await clearProvisionedRoles(existing);
+            if (existing.userId) await User.updateOne({ _id: existing.userId }, { $set: { fullName: person.fullName } });
+            await existing.save();
+            await provisionInvitation(existing, req.user._id, person.password);
+          }
+          updated += 1;
+          results.push({ email: person.email, status: existing.status, accountStatus: existing.accountStatus, updated: true });
+        } catch (error) {
+          errors.push(`${person.email}: ${error.message}`);
+        }
         continue;
       }
 
@@ -307,11 +367,20 @@ router.post('/event/:eventId/import', authenticateToken, async (req, res) => {
         },
         { upsert: true, new: true, setDefaultsOnInsert: true },
       );
-      await provisionInvitation(invitation, req.user._id, person.password);
-      results.push({ email: person.email, status: invitation.status, accountStatus: invitation.accountStatus });
+      try {
+        await provisionInvitation(invitation, req.user._id, person.password);
+        created += 1;
+        results.push({ email: person.email, status: invitation.status, accountStatus: invitation.accountStatus });
+      } catch (error) {
+        errors.push(`${person.email}: ${error.message}`);
+      }
     }
 
-    res.json({ message: `Đã nhập ${results.length} nhân sự.`, results });
+    const message = [
+      `Đã nhập ${created} nhân sự mới, cập nhật ${updated} nhân sự theo file.`,
+      errors.length ? `${errors.length} nhân sự lỗi.` : '',
+    ].filter(Boolean).join(' ');
+    res.json({ message, created, updated, errors, results });
   } catch (error) {
     console.error('Import Personnel Error:', error.message);
     res.status(500).json({ message: 'Không thể nhập danh sách nhân sự.' });
@@ -377,24 +446,18 @@ router.put('/:invitationId/details', authenticateToken, async (req, res) => {
         user.authProviders = [...new Set([...(user.authProviders || []), 'local'])];
         if (password) user.passwordHash = await bcrypt.hash(password, 10);
         await user.save();
-        await EventRole.updateMany(
-          { userId: user._id, eventId: invitation.eventId, role: { $in: ['judge', 'mentor'] } },
-          { $set: { status: 'removed' } },
-        );
       }
+      await clearProvisionedRoles(invitation);
     }
 
     invitation.email = email;
-    invitation.assignments = assignments.map((item) => ({
-      role: item.role,
-      isChiefJudge: item.role === 'judge' && Boolean(item.isChiefJudge),
-      roundName: String(item.roundName || '').trim(),
-      trackName: String(item.trackName || '').trim(),
-      note: String(item.note || '').trim(),
-    }));
+    invitation.assignments = assignments.map(plainAssignment);
     invitation.status = 'accepted';
     await invitation.save();
-    await provisionInvitation(invitation, req.user._id, password);
+    // Editing a revoked person must not silently give the access back.
+    if (invitation.accountStatus !== 'revoked') {
+      await provisionInvitation(invitation, req.user._id, password);
+    }
 
     res.json({ message: `Đã cập nhật thông tin của ${invitation.fullName}.` });
   } catch (error) {

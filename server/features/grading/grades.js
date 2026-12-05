@@ -722,30 +722,39 @@ router.post('/submit', authenticateToken, async (req, res) => {
 
     const existingScores = await Score.find({ teamId, roundId }).sort({ createdAt: 1 });
     let targetJudgeId = req.user._id;
-    if (req.body.judgeId && (
-      req.user.isSystemAdmin
-      || (userRole && ['admin_view', 'student_assistant'].includes(userRole.role))
-    )) {
-      targetJudgeId = req.body.judgeId;
-    }
-
-    if (targetJudgeId.toString() !== req.user._id.toString()) {
-      const assistAccess = await resolveAssistAccess({
-        team,
-        round,
-        judgeId: targetJudgeId,
-        coordinatorId: req.user._id,
+    let targetJudge = null;
+    const isOnBehalf = Boolean(req.body.judgeId) && req.body.judgeId.toString() !== req.user._id.toString();
+    if (isOnBehalf) {
+      // The Live Control Center grades or corrects a sheet in a judge's name; read-only staff cannot.
+      const canGradeOnBehalf = req.user.isSystemAdmin || await EventRole.exists({
+        userId: req.user._id,
+        eventId: team.eventId,
+        role: 'student_assistant',
+        status: 'active',
       });
-      if (!assistAccess.allowed) {
-        return res.status(403).json({
-          message: assistAccess.request?.status === 'pending'
-            ? 'Đang chờ giám khảo chấp thuận đề nghị hỗ trợ chấm điểm.'
-            : 'Bạn chưa được giám khảo cấp quyền hỗ trợ chấm điểm cho đội này.',
-        });
+      if (!canGradeOnBehalf) {
+        return res.status(403).json({ message: 'Chỉ Ban tổ chức mới được chấm hoặc sửa điểm thay giám khảo.' });
+      }
+      if (!mongoose.Types.ObjectId.isValid(req.body.judgeId)) {
+        return res.status(400).json({ message: 'Giám khảo không hợp lệ.' });
+      }
+      targetJudgeId = req.body.judgeId;
+      targetJudge = await User.findById(targetJudgeId).select('fullName email');
+      // A sheet may only be written for a judge of this team's board, or corrected where one already exists.
+      const hasSheet = existingScores.some((s) => s.judgeId.toString() === targetJudgeId.toString());
+      if (!hasSheet) {
+        const judgeRole = await findJudgeRoleForRound(targetJudgeId, team.eventId, roundId);
+        const judgesThisTeam = judgeRole
+          && (!judgeRole.trackId || judgeRole.trackId.toString() === team.trackId?.toString());
+        if (!targetJudge || !judgesThisTeam) {
+          return res.status(400).json({ message: 'Giám khảo này không được phân công chấm đội thi ở vòng này.' });
+        }
       }
     }
 
-    const policyRole = req.user.isSystemAdmin ? 'system_admin' : (userRole?.role || 'judge');
+    const policyRole = req.user.isSystemAdmin
+      ? 'system_admin'
+      : (isOnBehalf ? 'student_assistant' : (userRole?.role || 'judge'));
     const policy = validateScoreSubmissionPolicy(existingScores, policyRole, targetJudgeId);
     if (!policy.allowed) {
       await ScoreAudit.create({
@@ -753,7 +762,7 @@ router.post('/submit', authenticateToken, async (req, res) => {
         roundId,
         judgeId: targetJudgeId,
         actorId: req.user._id,
-        actorRole: userRole?.role || 'judge',
+        actorRole: policyRole,
         action: 'blocked_regrade',
         summary: policy.reason,
         reason: policy.reason,
@@ -831,7 +840,7 @@ router.post('/submit', authenticateToken, async (req, res) => {
         overallComment: score.overallComment,
         details: await ScoreDetail.find({ scoreId: score._id }).lean(),
       };
-      if (score.status === 'locked' && !req.user.isSystemAdmin && !(userRole && userRole.role === 'student_assistant')) {
+      if (score.status === 'locked' && !['system_admin', 'student_assistant'].includes(policyRole)) {
         return res.status(400).json({ message: 'Điểm số của bạn cho đội thi này trong vòng đấu này đã bị khoá.' });
       }
       score.totalRawScore = totalRawScore;
@@ -873,6 +882,16 @@ router.post('/submit', authenticateToken, async (req, res) => {
       overallComment,
       details: preparedDetails,
     }, criteriaList);
+    const judgeName = targetJudge?.fullName || targetJudge?.email || 'giám khảo';
+    let auditSummary;
+    if (isOnBehalf) {
+      auditSummary = previousScore
+        ? `Ban tổ chức đã sửa điểm thay ${judgeName}.`
+        : `Ban tổ chức đã chấm điểm thay ${judgeName}.`;
+    } else {
+      auditSummary = previousScore ? 'Kết quả chấm điểm đã được điều chỉnh theo quy trình kiểm soát.' : 'Giám khảo đã chấm điểm cho đội thi.';
+    }
+    const changeReason = typeof req.body.reason === 'string' ? req.body.reason.trim().slice(0, 500) : '';
 
     await ScoreAudit.create({
       scoreId: score._id,
@@ -880,9 +899,10 @@ router.post('/submit', authenticateToken, async (req, res) => {
       roundId,
       judgeId: targetJudgeId,
       actorId: req.user._id,
-      actorRole: userRole?.role || 'judge',
+      actorRole: policyRole,
       action: auditAction,
-      summary: previousScore ? 'Kết quả chấm điểm đã được điều chỉnh theo quy trình kiểm soát.' : 'Giám khảo đã chấm điểm cho đội thi.',
+      summary: auditSummary,
+      ...(changeReason ? { reason: changeReason } : {}),
       changeDetails,
       before: previousScore,
       after: {
@@ -900,7 +920,9 @@ router.post('/submit', authenticateToken, async (req, res) => {
       actorId: req.user._id,
       action: 'submit_score',
       type: 'grading',
-      details: `Giám khảo ${req.user.fullName} đã nộp điểm cho đội thi: "${team.name}" (Điểm thô: ${totalRawScore}, Điểm Track: ${Number(score.totalWeightedScore.toFixed(4))})`
+      details: isOnBehalf
+        ? `${req.user.fullName} đã ${previousScore ? 'sửa điểm' : 'chấm điểm'} thay giám khảo ${judgeName} cho đội thi: "${team.name}" (Điểm thô: ${totalRawScore}, Điểm Track: ${Number(score.totalWeightedScore.toFixed(4))})`
+        : `Giám khảo ${req.user.fullName} đã nộp điểm cho đội thi: "${team.name}" (Điểm thô: ${totalRawScore}, Điểm Track: ${Number(score.totalWeightedScore.toFixed(4))})`
     });
     await scoreLog.save();
 

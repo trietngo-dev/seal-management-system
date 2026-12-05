@@ -1,5 +1,5 @@
-import { formatFinalScore } from "../shared/scoreFormat";
-import { useState, useEffect, useRef } from "react";
+import { formatFinalScore, formatTrackScore } from "../shared/scoreFormat";
+import { useState, useEffect, useMemo, useRef } from "react";
 import { useOutletContext } from "react-router-dom";
 import axios from "axios";
 import { io, Socket } from "socket.io-client";
@@ -15,13 +15,26 @@ import {
   History,
   ShieldCheck,
   BellRing,
-  UserRoundCheck,
+  RotateCcw,
 } from "lucide-react";
 import { toast } from "sonner";
 import CustomSelect from "../shared/CustomSelect";
+import { useConform } from "../shared/ModalConform";
+
+const SCORE_STEP = 0.5;
+const isOnScoreStep = (value: number) => Math.abs(value / SCORE_STEP - Math.round(value / SCORE_STEP)) < 1e-9;
+const idOf = (value: any): string => String(value?._id || value || "");
+
+type JudgeOption = {
+  _id: string;
+  fullName: string;
+  email: string;
+  sheet: any | null;
+};
 
 export default function AdminLiveInteraction() {
   const { readOnly = false } = useOutletContext<{ readOnly?: boolean }>();
+  const conform = useConform();
   const token = localStorage.getItem("token");
   const socketRef = useRef<Socket | null>(null);
 
@@ -35,7 +48,7 @@ export default function AdminLiveInteraction() {
   // Data states
   const [teams, setTeams] = useState<any[]>([]);
   const [selectedTeam, setSelectedTeam] = useState<any | null>(null);
-  const [judges, setJudges] = useState<any[]>([]);
+  const [judgeRoles, setJudgeRoles] = useState<any[]>([]);
   const [rubric, setRubric] = useState<any | null>(null);
   const [criteria, setCriteria] = useState<any[]>([]);
 
@@ -45,48 +58,41 @@ export default function AdminLiveInteraction() {
   );
   const [liveLogs, setLiveLogs] = useState<any[]>([]);
 
-  // Score Override Panel states
+  // Grading-on-behalf states: the sheets every judge handed in for the selected team,
+  // and the sheet being edited for the selected judge.
+  const [teamSheets, setTeamSheets] = useState<any[]>([]);
+  const [scoreHistory, setScoreHistory] = useState<any[]>([]);
   const [selectedJudgeId, setSelectedJudgeId] = useState("");
-  const [overrideScores, setOverrideScores] = useState<{
-    [criterionId: string]: number;
-  }>({});
-  const [overrideComment, setOverrideComment] = useState("");
-  const [isSubmittingOverride, setIsSubmittingOverride] = useState(false);
-  const [isAssistActionLoading, setIsAssistActionLoading] = useState(false);
-  const [assistAccess, setAssistAccess] = useState({
-    allowed: false,
-    status: "not_requested",
-    autoGrantAvailable: false,
-    gradingEndTime: null as string | null,
-  });
-  const [scoreAccessState, setScoreAccessState] = useState<{
-    canSubmit: boolean;
-    reason: string;
-    existingScores: any[];
-    history: any[];
-  }>({
-    canSubmit: true,
-    reason: "",
-    existingScores: [],
-    history: [],
-  });
+  const [sheetScores, setSheetScores] = useState<Record<string, string>>({});
+  const [sheetComments, setSheetComments] = useState<Record<string, string>>({});
+  const [overallComment, setOverallComment] = useState("");
+  const [changeReason, setChangeReason] = useState("");
+  const [isDirty, setIsDirty] = useState(false);
+  const [isSubmittingSheet, setIsSubmittingSheet] = useState(false);
+  const [isRemindLoading, setIsRemindLoading] = useState(false);
+
+  const selectedTeamKey: string = selectedTeam?.teamId?._id || "";
+  const selectedTeamTrackId: string = idOf(selectedTeam?.trackId);
+  const selectedRound = rounds.find((round: any) => round._id === selectedRoundId);
+  const isRoundCompleted = selectedRound?.status === "completed";
 
   // Initial fetch
   useEffect(() => {
     fetchEvents();
   }, []);
 
-  // Refs to avoid stale closures in socket callbacks
+  // Socket callbacks are bound once per event: they read the latest state and handlers via refs.
   const selectedRoundIdRef = useRef(selectedRoundId);
-  const selectedTeamRef = useRef(selectedTeam);
-
+  const selectedTeamKeyRef = useRef(selectedTeamKey);
+  const isDirtyRef = useRef(isDirty);
+  const liveHandlersRef = useRef({ fetchLiveRankings: () => {}, fetchTeamSheets: () => {} });
+  // Declared before the data effects so they read the current values in the same commit
   useEffect(() => {
     selectedRoundIdRef.current = selectedRoundId;
-  }, [selectedRoundId]);
-
-  useEffect(() => {
-    selectedTeamRef.current = selectedTeam;
-  }, [selectedTeam]);
+    selectedTeamKeyRef.current = selectedTeamKey;
+    isDirtyRef.current = isDirty;
+    liveHandlersRef.current = { fetchLiveRankings, fetchTeamSheets };
+  });
 
   // Fetch rounds and roles when event is selected, and connect to socket room
   useEffect(() => {
@@ -113,27 +119,21 @@ export default function AdminLiveInteraction() {
 
     socket.on("connect", () => {
       socket.emit("join_live_room", { eventId: selectedEventId });
-      console.log(`Connected to live socket for event: ${selectedEventId}`);
     });
 
     socket.on("team_highlighted", (data: any) => {
-      console.log("Socket Event: team_highlighted", data);
       if (!data.roundId || data.roundId === selectedRoundIdRef.current) {
         setHighlightedTeamId(data.teamId);
       }
     });
 
-    // Listen for real-time score updates to refresh rankings
+    // Real-time score updates refresh the rankings, and the open team's sheets unless
+    // a sheet is being edited here (reloading would wipe the unsaved input).
     socket.on("score_updated", (data: any) => {
-      console.log("Socket Event: score_updated in AdminLiveInteraction:", data);
-      if (data.roundId === selectedRoundIdRef.current) {
-        fetchLiveRankings();
-        if (
-          selectedTeamRef.current &&
-          selectedTeamRef.current.teamId._id === data.teamId
-        ) {
-          fetchJudgeScoresForTeam();
-        }
+      if (data.roundId !== selectedRoundIdRef.current) return;
+      liveHandlersRef.current.fetchLiveRankings();
+      if (selectedTeamKeyRef.current === data.teamId && !isDirtyRef.current) {
+        liveHandlersRef.current.fetchTeamSheets();
       }
     });
 
@@ -165,22 +165,29 @@ export default function AdminLiveInteraction() {
     fetchLiveRankings();
   }, [selectedRoundId]);
 
+  // Keep the selected team in step with the refreshed standings
+  useEffect(() => {
+    setSelectedTeam((prev: any) =>
+      prev ? teams.find((item) => item.teamId._id === prev.teamId._id) || null : prev,
+    );
+  }, [teams]);
+
   // Rubric follows the selected team from its qualifying track (else its track's, else the round-wide one)
-  const selectedTeamTrackId = selectedTeam?.trackId?._id;
-  const selectedTeamId = selectedTeam?._id;
   useEffect(() => {
     if (selectedRoundId) fetchRubric();
-  }, [selectedRoundId, selectedTeamTrackId, selectedTeamId]);
+  }, [selectedRoundId, selectedTeamTrackId, selectedTeamKey]);
 
-  // Fetch score override details when selected team or judge changes
+  // Sheets and history of the selected team
   useEffect(() => {
-    if (!selectedTeam || !selectedRoundId || !selectedJudgeId) {
-      setOverrideScores({});
-      setOverrideComment("");
+    setIsDirty(false);
+    setChangeReason("");
+    if (!selectedTeamKey || !selectedRoundId) {
+      setTeamSheets([]);
+      setScoreHistory([]);
       return;
     }
-    fetchJudgeScoresForTeam();
-  }, [selectedTeam, selectedJudgeId, selectedRoundId]);
+    fetchTeamSheets();
+  }, [selectedTeamKey, selectedRoundId]);
 
   const fetchEvents = async () => {
     try {
@@ -245,27 +252,23 @@ export default function AdminLiveInteraction() {
           headers: { Authorization: `Bearer ${token}` },
         },
       );
-      const judgeRoles = res.data.filter(
-        (r: any) => r.role === "judge" && r.userId,
-      );
-      setJudges(judgeRoles.map((r: any) => r.userId));
-      if (judgeRoles.length > 0) {
-        setSelectedJudgeId(judgeRoles[0].userId._id);
-      }
+      setJudgeRoles(res.data.filter((r: any) => r.role === "judge" && r.userId));
     } catch (err) {
       toast.error("Không thể tải danh sách giám khảo");
     }
   };
 
   const fetchLiveRankings = async () => {
+    const roundId = selectedRoundIdRef.current;
+    if (!roundId) return;
     try {
       const res = await axios.get(
-        `http://localhost:5000/api/grades/live-ranking/${selectedRoundId}`,
+        `http://localhost:5000/api/grades/live-ranking/${roundId}`,
         {
           headers: { Authorization: `Bearer ${token}` },
         },
       );
-      setTeams(res.data.standings || []);
+      if (roundId === selectedRoundIdRef.current) setTeams(res.data.standings || []);
     } catch (err) {
       console.error(err);
     }
@@ -276,144 +279,166 @@ export default function AdminLiveInteraction() {
       const res = await axios.get(
         `http://localhost:5000/api/rubrics/round/${selectedRoundId}`,
         {
-          params: { trackId: selectedTeamTrackId || undefined, teamId: selectedTeamId || undefined },
+          params: { trackId: selectedTeamTrackId || undefined, teamId: selectedTeamKey || undefined },
           headers: { Authorization: `Bearer ${token}` },
         },
       );
       if (res.data && res.data.rubric) {
-        const activeRubric = res.data.rubric;
-        setRubric(activeRubric);
+        setRubric(res.data.rubric);
         setCriteria(res.data.criteria || []);
       } else {
         setRubric(null);
         setCriteria([]);
       }
     } catch (err) {
-      console.error("Fetch Rubric Error:", err);
       setRubric(null);
       setCriteria([]);
     }
   };
 
-  const fetchJudgeScoresForTeam = async () => {
-    if (!selectedTeam || !selectedRoundId) {
-      setScoreAccessState({ canSubmit: true, reason: "", existingScores: [], history: [] });
-      setAssistAccess({ allowed: false, status: "not_requested", autoGrantAvailable: false, gradingEndTime: null });
-      return;
-    }
-
+  const fetchTeamSheets = async () => {
+    const teamId = selectedTeamKeyRef.current;
+    const roundId = selectedRoundIdRef.current;
+    if (!teamId || !roundId) return;
     try {
-      const res = await axios.get(
-        `http://localhost:5000/api/grades/team/${selectedTeam.teamId._id}/round/${selectedRoundId}`,
-        {
+      const [sheetsRes, historyRes] = await Promise.all([
+        axios.get(`http://localhost:5000/api/grades/team/${teamId}/round/${roundId}`, {
           headers: { Authorization: `Bearer ${token}` },
-        },
-      );
-
-      const normalizedScores = Array.isArray(res.data.scores)
-        ? res.data.scores
-        : Array.isArray(res.data.judgesScores)
-          ? res.data.judgesScores
-          : [];
-
-      const selectedJudgeHasScore = selectedJudgeId
-        ? normalizedScores.some((entry: any) => {
-          const judge = entry.judge || entry.judgeId || entry.judgeId?._id || entry.judge?._id;
-          const judgeId = judge?._id ? judge._id.toString() : judge?._id?.toString() || judge?.toString();
-          return judgeId === selectedJudgeId;
-        })
-        : false;
-      const selectedJudgeScore = selectedJudgeId
-        ? normalizedScores.find((entry: any) => {
-          const judge = entry.judge || entry.judgeId;
-          const judgeId = judge?._id?.toString() || judge?.toString();
-          return judgeId === selectedJudgeId;
-        })
-        : null;
-      const hasExistingScore = Boolean(res.data.score || selectedJudgeHasScore);
-
-      if (selectedJudgeScore) {
-        const scoresByCriterion = (selectedJudgeScore.details || []).reduce(
-          (scores: Record<string, number>, detail: any) => {
-            const criterionId = detail.criterionId?._id?.toString()
-              || detail.criterionId?.toString();
-            if (criterionId) scores[criterionId] = detail.scoreValue;
-            return scores;
-          },
-          {},
-        );
-        setOverrideScores(scoresByCriterion);
-        setOverrideComment(selectedJudgeScore.score?.overallComment || "");
-      } else {
-        setOverrideScores({});
-        setOverrideComment("");
-      }
-      setScoreAccessState((prev) => ({
-        ...prev,
-        canSubmit: !hasExistingScore,
-        reason: hasExistingScore
-          ? ""
-          : "",
-        existingScores: normalizedScores,
-      }));
-
-      if (selectedJudgeId) {
-        const assistRes = await axios.get(
-          "http://localhost:5000/api/grades/assist/status",
-          {
-            params: {
-              teamId: selectedTeam.teamId._id,
-              roundId: selectedRoundId,
-              judgeId: selectedJudgeId,
-            },
-            headers: { Authorization: `Bearer ${token}` },
-          },
-        );
-        setAssistAccess({
-          allowed: Boolean(assistRes.data.allowed),
-          status: assistRes.data.status || "not_requested",
-          autoGrantAvailable: Boolean(assistRes.data.autoGrantAvailable),
-          gradingEndTime: assistRes.data.gradingEndTime || null,
-        });
-      }
-
-      const historyRes = await axios.get(
-        `http://localhost:5000/api/grades/team/${selectedTeam.teamId._id}/round/${selectedRoundId}/history`,
-        {
+        }),
+        axios.get(`http://localhost:5000/api/grades/team/${teamId}/round/${roundId}/history`, {
           headers: { Authorization: `Bearer ${token}` },
-        },
-      );
-      setScoreAccessState((prev) => ({
-        ...prev,
-        history: historyRes.data.history || [],
-      }));
+        }),
+      ]);
+      // Ignore a late answer for a team or round that is no longer open
+      if (teamId !== selectedTeamKeyRef.current || roundId !== selectedRoundIdRef.current) return;
+      setTeamSheets(Array.isArray(sheetsRes.data.judgesScores) ? sheetsRes.data.judgesScores : []);
+      setScoreHistory(historyRes.data.history || []);
     } catch (err) {
       console.error("Error fetching judge scores for team", err);
     }
   };
 
-  const handleAssistAction = async (action: "remind" | "request") => {
-    if (!selectedTeam || !selectedRoundId || !selectedJudgeId) {
-      toast.error("Vui lòng chọn đội thi và giám khảo.");
-      return;
+  // Judges who grade the selected team in this round (its board's judges, and any judge
+  // who already handed in a sheet for it), each with that sheet when there is one.
+  const teamJudges: JudgeOption[] = useMemo(() => {
+    if (!selectedTeamKey) return [];
+    const judgesById = new Map<string, { _id: string; fullName: string; email: string }>();
+    judgeRoles.forEach((role: any) => {
+      const roleTrackId = idOf(role.trackId);
+      const roleRoundId = idOf(role.roundId);
+      const gradesThisTeam = roleTrackId
+        ? roleTrackId === selectedTeamTrackId
+        : !roleRoundId || roleRoundId === selectedRoundId;
+      if (gradesThisTeam) {
+        judgesById.set(idOf(role.userId), {
+          _id: idOf(role.userId),
+          fullName: role.userId.fullName,
+          email: role.userId.email,
+        });
+      }
+    });
+    teamSheets.forEach((sheet: any) => {
+      const judgeId = idOf(sheet.judge);
+      if (judgeId && !judgesById.has(judgeId)) {
+        judgesById.set(judgeId, { _id: judgeId, fullName: sheet.judge?.fullName, email: sheet.judge?.email });
+      }
+    });
+    return [...judgesById.values()].map((judge) => ({
+      ...judge,
+      fullName: judge.fullName || judge.email || "Giám khảo",
+      email: judge.email || "",
+      sheet: teamSheets.find((sheet: any) => idOf(sheet.judge) === judge._id) || null,
+    }));
+  }, [judgeRoles, teamSheets, selectedTeamKey, selectedTeamTrackId, selectedRoundId]);
+
+  const selectedJudge = teamJudges.find((judge) => judge._id === selectedJudgeId) || null;
+  const selectedSheet = selectedJudge?.sheet || null;
+
+  // Keep the selected judge among the team's judges
+  useEffect(() => {
+    if (teamJudges.length && !teamJudges.some((judge) => judge._id === selectedJudgeId)) {
+      setSelectedJudgeId(teamJudges[0]._id);
     }
+  }, [teamJudges, selectedJudgeId]);
+
+  const loadSheetIntoForm = (sheet: any | null) => {
+    const scores: Record<string, string> = {};
+    const comments: Record<string, string> = {};
+    (sheet?.details || []).forEach((detail: any) => {
+      const criterionId = idOf(detail.criterionId);
+      if (!criterionId) return;
+      scores[criterionId] = String(detail.scoreValue ?? "");
+      comments[criterionId] = detail.comment || "";
+    });
+    setSheetScores(scores);
+    setSheetComments(comments);
+    setOverallComment(sheet?.score?.overallComment || "");
+    setChangeReason("");
+    setIsDirty(false);
+  };
+
+  // Show the selected judge's sheet; a refreshed sheet reloads it (socket refreshes skip while editing)
+  const selectedSheetKey = `${selectedTeamKey}|${selectedJudgeId}|${selectedSheet?.score?._id || ""}|${selectedSheet?.score?.updatedAt || ""}`;
+  useEffect(() => {
+    loadSheetIntoForm(selectedSheet);
+  }, [selectedSheetKey]);
+
+  // Same formula the server stores as totalWeightedScore: sum(score x weight / total weight)
+  const sheetPreview = useMemo(() => {
+    const totalWeight = Number(rubric?.totalWeight)
+      || criteria.reduce((sum: number, c: any) => sum + (Number(c.weight) || 0), 0);
+    let weighted = 0;
+    let filled = 0;
+    criteria.forEach((c: any) => {
+      const value = parseFloat(sheetScores[c._id]);
+      if (Number.isNaN(value)) return;
+      filled += 1;
+      if (totalWeight > 0) weighted += value * ((Number(c.weight) || 0) / totalWeight);
+    });
+    return { filled, trackScore: formatTrackScore(weighted) };
+  }, [criteria, rubric, sheetScores]);
+
+  const canEditSheet = !readOnly && Boolean(rubric?.isLocked) && !isRoundCompleted && Boolean(selectedJudge);
+
+  const updateSheetScore = (criterionId: string, value: string) => {
+    setSheetScores((prev) => ({ ...prev, [criterionId]: value }));
+    setIsDirty(true);
+  };
+
+  const updateSheetComment = (criterionId: string, value: string) => {
+    setSheetComments((prev) => ({ ...prev, [criterionId]: value }));
+    setIsDirty(true);
+  };
+
+  const selectJudge = async (judgeId: string) => {
+    if (judgeId === selectedJudgeId) return;
+    if (isDirty) {
+      const discard = await conform({
+        title: "Bỏ thay đổi chưa lưu?",
+        message: "Bài chấm đang sửa chưa được lưu. Chuyển sang giám khảo khác sẽ bỏ các thay đổi này.",
+        conformText: "Bỏ thay đổi",
+        cancelText: "Ở lại",
+        variant: "warning",
+      });
+      if (!discard) return;
+    }
+    setSelectedJudgeId(judgeId);
+  };
+
+  const handleRemindJudge = async () => {
+    if (!selectedTeamKey || !selectedRoundId || !selectedJudgeId) return;
     try {
-      setIsAssistActionLoading(true);
+      setIsRemindLoading(true);
       const response = await axios.post(
-        `http://localhost:5000/api/grades/assist/${action}`,
-        {
-          teamId: selectedTeam.teamId._id,
-          roundId: selectedRoundId,
-          judgeId: selectedJudgeId,
-        },
+        "http://localhost:5000/api/grades/assist/remind",
+        { teamId: selectedTeamKey, roundId: selectedRoundId, judgeId: selectedJudgeId },
         { headers: { Authorization: `Bearer ${token}` } },
       );
       toast.success(response.data.message);
-      await fetchJudgeScoresForTeam();
     } catch (err: any) {
-      toast.error(err.response?.data?.message || "Không thể gửi yêu cầu đến giám khảo.");
+      toast.error(err.response?.data?.message || "Không thể gửi nhắc nhở đến giám khảo.");
     } finally {
-      setIsAssistActionLoading(false);
+      setIsRemindLoading(false);
     }
   };
 
@@ -443,73 +468,71 @@ export default function AdminLiveInteraction() {
     }
   };
 
-  const handleScoreChange = (criterionId: string, val: number) => {
-    setOverrideScores((prev) => ({
-      ...prev,
-      [criterionId]: val,
-    }));
-  };
+  const handleSaveSheet = async () => {
+    if (!selectedTeamKey || !rubric || !selectedJudge) {
+      toast.error("Vui lòng chọn đội thi và giám khảo.");
+      return;
+    }
+    if (!canEditSheet) return;
 
-  const handleSaveOverride = async () => {
-    if (!selectedTeam || !rubric || !selectedJudgeId) {
-      toast.error("Vui lòng chọn đầy đủ Đội thi, Giám khảo và Rubric.");
+    // Same rules as the judge's own sheet: every criterion, within 0..max, in 0.5 steps
+    const problems: string[] = [];
+    criteria.forEach((c: any) => {
+      const raw = sheetScores[c._id];
+      const value = parseFloat(raw);
+      const label = c.code || c.name;
+      if (raw === undefined || raw === "" || Number.isNaN(value)) problems.push(`${label}: chưa nhập`);
+      else if (value < 0 || value > Number(c.maxScore)) problems.push(`${label}: ngoài khoảng 0–${c.maxScore}`);
+      else if (!isOnScoreStep(value)) problems.push(`${label}: phải theo nấc 0,5`);
+    });
+    if (problems.length) {
+      toast.error(`Chưa thể lưu điểm — ${problems.join("; ")}.`);
       return;
     }
 
-    if (!scoreAccessState.canSubmit) {
-      toast.error(
-        scoreAccessState.reason || "Kết quả chấm điểm đã được gửi.",
-      );
-      return;
-    }
+    const isEditing = Boolean(selectedSheet);
+    const confirmed = await conform({
+      title: isEditing ? "Sửa điểm thay giám khảo" : "Chấm điểm thay giám khảo",
+      message: isEditing
+        ? `Ghi đè bài chấm của ${selectedJudge.fullName} cho đội ${selectedTeam.teamId.name}? Điểm cũ và điểm mới được lưu vào lịch sử chấm điểm.`
+        : `Nộp bài chấm cho đội ${selectedTeam.teamId.name} dưới tên giám khảo ${selectedJudge.fullName}? Thao tác được ghi vào lịch sử chấm điểm.`,
+      conformText: isEditing ? "Lưu điểm đã sửa" : "Nộp điểm",
+      cancelText: "Hủy",
+      variant: "warning",
+    });
+    if (!confirmed) return;
 
-    if (!assistAccess.allowed) {
-      toast.error("Bạn cần được giám khảo chấp thuận trước khi hỗ trợ chấm điểm.");
-      return;
-    }
-
-    // Verify all criteria are scored
-    const emptyCriteria = criteria.filter(
-      (c) => overrideScores[c._id] === undefined,
-    );
-    if (emptyCriteria.length > 0) {
-      toast.error(
-        `Vui lòng nhập điểm cho tất cả tiêu chí: ${emptyCriteria.map((c) => c.code).join(", ")}`,
-      );
-      return;
-    }
-
-    setIsSubmittingOverride(true);
+    setIsSubmittingSheet(true);
     try {
-      const details = Object.entries(overrideScores).map(
-        ([critId, scoreVal]) => ({
-          criterionId: critId,
-          scoreValue: scoreVal,
-        }),
-      );
-
       await axios.post(
         "http://localhost:5000/api/grades/submit",
         {
-          teamId: selectedTeam.teamId._id,
+          teamId: selectedTeamKey,
           roundId: selectedRoundId,
           rubricId: rubric._id,
-          judgeId: selectedJudgeId, // override judge
-          details,
-          overallComment: overrideComment,
+          judgeId: selectedJudge._id,
+          details: criteria.map((c: any) => ({
+            criterionId: c._id,
+            scoreValue: parseFloat(sheetScores[c._id]),
+            comment: sheetComments[c._id]?.trim() || undefined,
+          })),
+          overallComment,
+          reason: changeReason.trim() || undefined,
         },
         {
           headers: { Authorization: `Bearer ${token}` },
         },
       );
 
-      toast.success("Đã cập nhật điểm số thành công!");
-      fetchLiveRankings(); // reload list rankings
-      fetchJudgeScoresForTeam(); // reload detail override form
+      toast.success(isEditing ? `Đã sửa điểm của ${selectedJudge.fullName}.` : `Đã chấm điểm thay ${selectedJudge.fullName}.`);
+      setIsDirty(false);
+      setChangeReason("");
+      fetchLiveRankings();
+      fetchTeamSheets();
     } catch (err: any) {
-      toast.error(err.response?.data?.message || "Lỗi khi cập nhật điểm số");
+      toast.error(err.response?.data?.message || "Lỗi khi lưu điểm số");
     } finally {
-      setIsSubmittingOverride(false);
+      setIsSubmittingSheet(false);
     }
   };
 
@@ -822,272 +845,325 @@ export default function AdminLiveInteraction() {
                 )}
               </div>
 
-              {/* LIVE JUDGES SCORES DETAILS CARD */}
+              {/* JUDGES OF THIS TEAM */}
               <div className="space-y-3">
-                <h4 className="text-xs font-bold uppercase text-slate-400 tracking-wider font-mono">
-                  Chi tiết điểm từ các Giám khảo
+                <h4 className="text-xs font-bold uppercase text-slate-500 tracking-wider font-mono">
+                  Giám khảo chấm đội này
                 </h4>
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                  {selectedTeam.judges && selectedTeam.judges.length > 0 ? (
-                    selectedTeam.judges.map((j: any, jIdx: number) => {
-                      const judgeId = (j._id || j.judgeId?._id || j.judgeId)?.toString();
-                      const isSelected = judgeId === selectedJudgeId;
+                {teamJudges.length > 0 ? (
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3" role="radiogroup" aria-label="Chọn giám khảo">
+                    {teamJudges.map((judge) => {
+                      const isSelected = judge._id === selectedJudgeId;
                       return (
                         <button
-                          key={judgeId || jIdx}
+                          key={judge._id}
                           type="button"
-                          onClick={() => judgeId && setSelectedJudgeId(judgeId)}
-                          aria-pressed={isSelected}
-                          className={`p-3 rounded-xl border flex justify-between items-center text-xs text-left transition-all focus:outline-hidden focus:ring-2 focus:ring-cyan-500/70 ${isSelected
-                            ? "bg-cyan-500/10 border-cyan-500/60 shadow-[0_0_16px_rgba(6,182,212,0.12)]"
-                            : "bg-slate-900/30 border-slate-850 hover:border-slate-700 hover:bg-slate-900/60"
+                          role="radio"
+                          aria-checked={isSelected}
+                          onClick={() => selectJudge(judge._id)}
+                          className={`p-3 rounded-xl border flex justify-between items-center gap-2 text-xs text-left transition-all focus:outline-hidden focus:ring-2 focus:ring-[#F27024]/30 ${isSelected
+                            ? "bg-primary/10 border-primary/50 shadow-xs"
+                            : "bg-white border-slate-200 hover:border-slate-300 hover:bg-slate-50"
                             }`}
                         >
-                          <div className="flex items-center gap-2">
-                            <UserCheck size={14} className={isSelected ? "text-cyan-400" : "text-slate-500"} />
-                            <span className="font-bold text-slate-200">
-                              {j.fullName}
-                            </span>
+                          <div className="flex min-w-0 items-center gap-2">
+                            <UserCheck size={14} className={`shrink-0 ${isSelected ? "text-primary" : "text-slate-400"}`} />
+                            <div className="min-w-0">
+                              <span className="block truncate font-bold text-slate-800">{judge.fullName}</span>
+                              {judge.email && <span className="block truncate text-[10px] text-slate-500">{judge.email}</span>}
+                            </div>
                           </div>
-                          <span className="font-mono font-bold text-cyan-400 bg-cyan-900/10 border border-cyan-900/20 px-2 py-0.5 rounded-sm">
-                            {j.score}đ
-                          </span>
+                          {judge.sheet ? (
+                            <span className="shrink-0 font-mono font-bold text-primary bg-primary/10 border border-primary/20 px-2 py-0.5 rounded-sm">
+                              {formatTrackScore(judge.sheet.score?.totalWeightedScore)}đ
+                            </span>
+                          ) : (
+                            <span className="shrink-0 rounded-sm border border-amber-200 bg-amber-50 px-2 py-0.5 text-[10px] font-bold text-amber-700">
+                              Chưa chấm
+                            </span>
+                          )}
                         </button>
                       );
-                    })
-                  ) : (
-                    <p className="col-span-2 text-xs text-slate-500 font-mono italic">
-                      Chưa có giám khảo nào hoàn tất và nộp điểm.
-                    </p>
-                  )}
-                </div>
+                    })}
+                  </div>
+                ) : (
+                  <p className="text-xs text-slate-500 font-mono italic">
+                    Chưa có giám khảo nào được phân công chấm bảng của đội này.
+                  </p>
+                )}
               </div>
 
-              {/* QUICK SCORE EDIT PANEL (OVERRIDE JUDGE SCORE) */}
-              <div className="bg-slate-900/20 border border-slate-850 p-5 rounded-2xl space-y-5">
-                <div className="flex flex-col sm:flex-row justify-between sm:items-center gap-3 pb-3 border-b border-slate-850">
+              {/* GRADE / EDIT A SHEET ON BEHALF OF THE SELECTED JUDGE */}
+              <div className="border border-slate-200 bg-slate-50/60 p-5 rounded-2xl space-y-5">
+                <div className="flex flex-col sm:flex-row justify-between sm:items-center gap-3 pb-3 border-b border-slate-200">
                   <div className="flex items-center gap-2">
-                    <Edit3 size={16} className="text-cyan-400" />
-                    <h4 className="text-xs font-extrabold uppercase text-white tracking-widest font-mono">
-                      THEO DÕI & HỖ TRỢ HOÀN TẤT CHẤM ĐIỂM
+                    <Edit3 size={16} className="text-primary" />
+                    <h4 className="text-xs font-extrabold uppercase text-slate-800 tracking-widest font-mono">
+                      {selectedSheet ? "Sửa điểm thay giám khảo" : "Chấm điểm thay giám khảo"}
                     </h4>
                   </div>
-
-                  {/* Select Judge to Override */}
-                  <select
-                    value={selectedJudgeId}
-                    onChange={(e) => setSelectedJudgeId(e.target.value)}
-                    className="bg-slate-950 border border-slate-800 text-slate-350 text-xs px-2.5 py-1.5 rounded-lg focus:outline-hidden w-48 font-semibold"
-                  >
-                    {judges.map((jg) => (
-                      <option key={jg._id} value={jg._id}>
-                        {jg.fullName} ({jg.email.split("@")[0]})
-                      </option>
-                    ))}
-                  </select>
+                  {rubric && (
+                    <span className="text-[10px] font-mono text-slate-500">
+                      Rubric: <strong className="text-slate-700">{rubric.name || "Rubric vòng thi"}</strong>
+                    </span>
+                  )}
                 </div>
 
-                {rubric ? (
+                {!rubric ? (
+                  <p className="text-center py-4 text-xs text-slate-500 font-mono italic">
+                    Chưa có Rubric áp dụng cho đội này ở vòng thi này. Không thể chấm điểm.
+                  </p>
+                ) : !selectedJudge ? (
+                  <p className="text-center py-4 text-xs text-slate-500 font-mono italic">
+                    Chọn một giám khảo ở trên để chấm hoặc sửa điểm.
+                  </p>
+                ) : (
                   <div className="space-y-4">
                     {readOnly ? (
-                      <p className="rounded-xl border border-slate-800 bg-slate-950/40 px-3 py-2 text-xs text-slate-400 font-mono">
+                      <p className="rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs text-slate-500 font-mono">
                         Chế độ xem: chọn giám khảo để xem chi tiết điểm đã chấm.
                       </p>
-                    ) : null}
-                    {scoreAccessState.reason ? (
-                      <div className="flex items-start gap-2 rounded-xl border border-amber-500/30 bg-amber-500/10 px-3 py-3 text-xs text-amber-200">
+                    ) : !rubric.isLocked ? (
+                      <div className="flex items-start gap-2 rounded-xl border border-amber-200 bg-amber-50 px-3 py-3 text-xs text-amber-800">
                         <ShieldCheck size={16} className="mt-0.5 shrink-0" />
-                        <div>
-                          <p className="font-bold uppercase tracking-[0.2em] text-amber-300">
-                            Kết quả chấm điểm
-                          </p>
-                          <p>{scoreAccessState.reason}</p>
-                        </div>
+                        <p>Rubric chưa được khóa. Cần khóa Rubric ở Thiết lập sự kiện trước khi chấm điểm.</p>
                       </div>
-                    ) : null}
-
-                    {scoreAccessState.canSubmit && !readOnly && !assistAccess.allowed ? (
-                      <div className="rounded-2xl border border-slate-800 bg-slate-950/40 p-4 space-y-3">
-                        <div>
-                          <p className="text-xs font-bold text-slate-200">
-                            Giám khảo chưa gửi kết quả chấm
-                          </p>
-                          <p className="mt-1 text-[11px] text-slate-400">
-                            Bạn có thể gửi nhắc nhở hoặc đề nghị giám khảo cho phép hỗ trợ hoàn tất bài chấm.
-                          </p>
-                        </div>
-                        {assistAccess.status === "pending" ? (
-                          <p className="rounded-lg bg-amber-500/10 px-3 py-2 text-[11px] text-amber-300">
-                            Đề nghị đã được gửi và đang chờ giám khảo phản hồi.
-                          </p>
-                        ) : null}
-                        <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                          <button
-                            type="button"
-                            disabled={isAssistActionLoading}
-                            onClick={() => handleAssistAction("remind")}
-                            className="flex items-center justify-center gap-2 rounded-xl border border-slate-700 bg-slate-900 px-3 py-2.5 text-xs font-bold text-slate-200 transition-colors hover:bg-slate-800 focus:outline-hidden focus:ring-2 focus:ring-slate-600 disabled:opacity-50"
-                          >
-                            <BellRing size={14} />
-                            Nhắc hoàn tất chấm điểm
-                          </button>
-                          <button
-                            type="button"
-                            disabled={isAssistActionLoading || assistAccess.status === "pending"}
-                            onClick={() => handleAssistAction("request")}
-                            className="flex items-center justify-center gap-2 rounded-xl bg-cyan-500 px-3 py-2.5 text-xs font-bold text-slate-950 transition-colors hover:bg-cyan-400 focus:outline-hidden focus:ring-2 focus:ring-cyan-400/50 disabled:opacity-50"
-                          >
-                            <UserRoundCheck size={14} />
-                            Đề nghị hỗ trợ chấm điểm
-                          </button>
-                        </div>
+                    ) : isRoundCompleted ? (
+                      <div className="flex items-start gap-2 rounded-xl border border-amber-200 bg-amber-50 px-3 py-3 text-xs text-amber-800">
+                        <ShieldCheck size={16} className="mt-0.5 shrink-0" />
+                        <p>Vòng thi đã kết thúc, điểm đã được chốt và không thể sửa.</p>
                       </div>
-                    ) : null}
-
-                    {scoreAccessState.canSubmit && assistAccess.allowed ? (
-                      <div className="flex items-start gap-2 rounded-xl border border-cyan-500/30 bg-cyan-500/10 px-3 py-3 text-xs text-cyan-200">
-                        <UserRoundCheck size={16} className="mt-0.5 shrink-0" />
+                    ) : (
+                      <div className="flex flex-col gap-3 rounded-xl border border-slate-200 bg-white px-3 py-3 text-xs text-slate-600 sm:flex-row sm:items-center sm:justify-between">
                         <p>
-                          {assistAccess.status === "auto_granted"
-                            ? "Thời gian chấm còn không quá 5 phút. Quyền hỗ trợ hoàn tất bài chấm đã được mở tự động."
-                            : "Giám khảo đã chấp thuận. Bạn có thể hỗ trợ hoàn tất bài chấm này."}
+                          {selectedSheet
+                            ? <>Đang sửa bài chấm của <strong className="text-slate-800">{selectedJudge.fullName}</strong>. Điểm cũ và mới được ghi vào lịch sử.</>
+                            : <><strong className="text-slate-800">{selectedJudge.fullName}</strong> chưa nộp điểm cho đội này. Bạn có thể chấm thay theo Rubric bên dưới.</>}
                         </p>
+                        {!selectedSheet && (
+                          <button
+                            type="button"
+                            disabled={isRemindLoading}
+                            onClick={handleRemindJudge}
+                            className="inline-flex shrink-0 items-center justify-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-[11px] font-bold text-slate-700 transition-colors hover:bg-slate-50 focus:outline-hidden focus:ring-2 focus:ring-[#F27024]/30 disabled:opacity-50"
+                          >
+                            <BellRing size={13} />
+                            Nhắc giám khảo
+                          </button>
+                        )}
                       </div>
-                    ) : null}
+                    )}
 
-                    {(!scoreAccessState.canSubmit || assistAccess.allowed) && <div className="space-y-4">
-                      {/* CRITERIA SCORES OVERRIDE INPUTS */}
-                      <div className="space-y-3.5">
-                        {criteria.map((c) => {
-                          const val = overrideScores[c._id];
-                          return (
-                            <div
-                              key={c._id}
-                              className="flex flex-col sm:flex-row justify-between sm:items-center gap-3 bg-slate-950/40 p-3 rounded-xl border border-white/5"
-                            >
-                              <div className="space-y-0.5">
+                    {/* CRITERIA OF THE TEAM'S RUBRIC */}
+                    <div className="space-y-3">
+                      {criteria.map((c: any) => {
+                        const raw = sheetScores[c._id] ?? "";
+                        const value = parseFloat(raw);
+                        const hasValue = raw !== "" && !Number.isNaN(value);
+                        const isInvalid = hasValue && (value < 0 || value > Number(c.maxScore) || !isOnScoreStep(value));
+                        return (
+                          <div key={c._id} className="space-y-2.5 rounded-xl border border-slate-200 bg-white p-3">
+                            <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+                              <div className="min-w-0 space-y-0.5">
                                 <div className="flex items-center gap-1.5">
-                                  <span className="font-extrabold font-mono text-[10px] text-cyan-400 bg-cyan-900/10 px-1.5 py-0.5 rounded-sm border border-cyan-900/25">
+                                  <span className="font-extrabold font-mono text-[10px] text-primary bg-primary/10 px-1.5 py-0.5 rounded-sm border border-primary/20">
                                     {c.code}
                                   </span>
-                                  <span className="text-xs font-bold text-slate-200">
-                                    {c.name}
-                                  </span>
+                                  <span className="text-xs font-bold text-slate-800">{c.name}</span>
                                 </div>
-                                <p className="text-[10px] text-slate-500 truncate max-w-sm">
-                                  Trọng số: {c.weight}% | Tối đa: {c.maxScore}đ
+                                {c.description && (
+                                  <p className="text-[11px] leading-relaxed text-slate-500">{c.description}</p>
+                                )}
+                                <p className="text-[10px] text-slate-400">
+                                  Trọng số: {c.weight} · Tối đa: {c.maxScore}đ · Nấc 0,5
                                 </p>
                               </div>
-
-                              <div className="flex items-center gap-2 self-end sm:self-auto">
+                              <div className="flex shrink-0 items-center gap-2 self-end sm:self-auto">
                                 <input
                                   type="number"
                                   min={0}
                                   max={c.maxScore}
-                                  step={0.5}
-                                  value={val !== undefined ? val : ""}
-                                  disabled={readOnly || !scoreAccessState.canSubmit || !assistAccess.allowed}
-                                  onChange={(e) =>
-                                    handleScoreChange(
-                                      c._id,
-                                      parseFloat(e.target.value) || 0,
-                                    )
-                                  }
-                                  className="bg-slate-900 border border-slate-750 text-slate-200 text-xs px-2 py-1 w-16 text-center rounded-lg font-bold font-mono focus:outline-hidden focus:ring-1 focus:ring-cyan-500 disabled:cursor-default disabled:opacity-80"
+                                  step={SCORE_STEP}
+                                  inputMode="decimal"
+                                  value={raw}
+                                  placeholder={`0-${c.maxScore}`}
+                                  disabled={!canEditSheet}
+                                  aria-label={`Điểm tiêu chí ${c.code || c.name}`}
+                                  aria-invalid={isInvalid}
+                                  onChange={(e) => updateSheetScore(c._id, e.target.value)}
+                                  className={`w-20 rounded-lg border bg-white px-2 py-1.5 text-center text-sm font-bold font-mono text-slate-900 focus:outline-hidden focus:ring-2 disabled:cursor-default disabled:bg-slate-50 ${isInvalid ? "border-rose-400 focus:ring-rose-300" : "border-slate-300 focus:border-primary focus:ring-[#F27024]/30"}`}
                                 />
-                                <span className="text-xs text-slate-500 font-mono">
-                                  / {c.maxScore}đ
-                                </span>
+                                <span className="text-xs text-slate-500 font-mono">/ {c.maxScore}đ</span>
                               </div>
                             </div>
-                          );
-                        })}
-                      </div>
+                            {isInvalid && (
+                              <p className="text-[11px] font-semibold text-rose-600">
+                                Điểm phải trong khoảng 0–{c.maxScore} và theo nấc 0,5.
+                              </p>
+                            )}
+                            {Array.isArray(c.gradingLevels) && c.gradingLevels.length > 0 && (
+                              <div className="flex flex-wrap gap-1.5">
+                                {c.gradingLevels.map((level: any, levelIndex: number) => {
+                                  const isMatched = hasValue && value >= level.minScore && value <= level.maxScore;
+                                  return (
+                                    <button
+                                      key={levelIndex}
+                                      type="button"
+                                      disabled={!canEditSheet}
+                                      title={level.description || undefined}
+                                      onClick={() => updateSheetScore(c._id, String(level.maxScore))}
+                                      className={`rounded-lg border px-2 py-1 text-[10px] font-bold transition-colors disabled:cursor-default ${isMatched
+                                        ? "border-primary/40 bg-primary/10 text-primary"
+                                        : "border-slate-200 bg-white text-slate-600 enabled:hover:border-slate-300 enabled:hover:bg-slate-50"
+                                        }`}
+                                    >
+                                      {level.label} ({level.minScore}–{level.maxScore})
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            )}
+                            <textarea
+                              rows={2}
+                              value={sheetComments[c._id] || ""}
+                              disabled={!canEditSheet}
+                              placeholder="Nhận xét cho tiêu chí này (không bắt buộc)"
+                              aria-label={`Nhận xét tiêu chí ${c.code || c.name}`}
+                              onChange={(e) => updateSheetComment(c._id, e.target.value)}
+                              className="w-full resize-y rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-[11px] text-slate-700 placeholder-slate-400 focus:border-primary focus:outline-hidden focus:ring-2 focus:ring-[#F27024]/30 disabled:bg-slate-50"
+                            />
+                          </div>
+                        );
+                      })}
+                    </div>
 
+                    <div className="space-y-1.5">
+                      <label htmlFor="live-overall-comment" className="block text-[10px] font-extrabold text-slate-500 uppercase tracking-widest font-mono">
+                        Nhận xét tổng quan của giám khảo
+                      </label>
+                      <textarea
+                        id="live-overall-comment"
+                        rows={3}
+                        placeholder="Nhận xét tổng quan cho đội thi..."
+                        value={overallComment}
+                        disabled={!canEditSheet}
+                        onChange={(e) => {
+                          setOverallComment(e.target.value);
+                          setIsDirty(true);
+                        }}
+                        className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs text-slate-700 placeholder-slate-400 focus:border-primary focus:outline-hidden focus:ring-2 focus:ring-[#F27024]/30 disabled:bg-slate-50"
+                      />
+                    </div>
+
+                    {canEditSheet && selectedSheet && (
                       <div className="space-y-1.5">
-                        <label className="block text-[10px] font-extrabold text-slate-500 uppercase tracking-widest font-mono">
-                          Ý kiến nhận xét tổng quan của giám khảo
+                        <label htmlFor="live-change-reason" className="block text-[10px] font-extrabold text-slate-500 uppercase tracking-widest font-mono">
+                          Lý do sửa điểm (ghi vào lịch sử)
                         </label>
-                        <textarea
-                          rows={3}
-                          placeholder="Admin nhập phản hồi bổ sung hoặc nhận xét của giám khảo..."
-                          value={overrideComment}
-                          disabled={readOnly || !scoreAccessState.canSubmit || !assistAccess.allowed}
-                          onChange={(e) => setOverrideComment(e.target.value)}
-                          className="bg-slate-950 border border-slate-800 text-slate-350 text-xs px-3 py-2 w-full rounded-xl focus:outline-hidden focus:ring-1 focus:ring-cyan-500 placeholder-slate-650"
+                        <input
+                          id="live-change-reason"
+                          value={changeReason}
+                          maxLength={500}
+                          placeholder="Ví dụ: Giám khảo nhờ sửa do nhập nhầm tiêu chí C2"
+                          onChange={(e) => setChangeReason(e.target.value)}
+                          className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs text-slate-700 placeholder-slate-400 focus:border-primary focus:outline-hidden focus:ring-2 focus:ring-[#F27024]/30"
                         />
                       </div>
+                    )}
 
-                      {!readOnly && scoreAccessState.canSubmit && assistAccess.allowed && <button
-                        onClick={handleSaveOverride}
-                        disabled={isSubmittingOverride}
-                        className="w-full bg-cyan-500 hover:bg-cyan-400 disabled:opacity-50 text-slate-950 font-black text-xs uppercase py-2.5 rounded-xl tracking-widest transition-all cursor-pointer flex items-center justify-center gap-1.5 shadow-[0_0_20px_rgba(6,182,212,0.3)]"
-                      >
-                        <Save size={14} />
-                        <span>
-                          {isSubmittingOverride ? "Đang xử lý..." : "Hoàn tất hỗ trợ chấm điểm"}
+                    <div className="flex flex-col gap-3 rounded-xl border border-slate-200 bg-white px-4 py-3 sm:flex-row sm:items-center sm:justify-between">
+                      <div className="text-xs text-slate-600">
+                        Điểm Track xem trước:{" "}
+                        <strong className="font-mono text-base text-primary">{sheetPreview.trackScore}đ</strong>
+                        <span className="ml-2 text-[10px] text-slate-400">
+                          ({sheetPreview.filled}/{criteria.length} tiêu chí)
                         </span>
-                      </button>}
-                    </div>}
-
-                    <div className="rounded-2xl border border-slate-800 bg-slate-950/40 p-4 space-y-3">
-                      <div className="flex items-center gap-2">
-                        <History size={16} className="text-cyan-400" />
-                        <h5 className="text-[11px] font-extrabold uppercase tracking-[0.2em] text-slate-200">
-                          Lịch sử chấm điểm
-                        </h5>
                       </div>
-
-                      {scoreAccessState.history.length > 0 ? (
-                        <div className="space-y-3 max-h-64 overflow-y-auto pr-1">
-                          {scoreAccessState.history.map((item: any) => (
-                            <div
-                              key={item._id}
-                              className="rounded-xl border border-slate-800 bg-slate-900/50 p-3 text-xs text-slate-300"
+                      {canEditSheet && (
+                        <div className="flex flex-wrap gap-2">
+                          {isDirty && (
+                            <button
+                              type="button"
+                              onClick={() => loadSheetIntoForm(selectedSheet)}
+                              className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-2.5 text-xs font-bold text-slate-600 transition-colors hover:bg-slate-50 focus:outline-hidden focus:ring-2 focus:ring-slate-300"
                             >
-                              <div className="flex flex-wrap items-center justify-between gap-2">
-                                <span className="font-bold text-slate-100">
-                                  {item.action === "submit_score"
-                                    ? "Chấm điểm"
-                                    : item.action === "regrade_score"
-                                      ? "Điều chỉnh kết quả có kiểm soát"
-                                      : "Hành động bị chặn"}
-                                </span>
-                                <span className="text-[10px] text-slate-500">
-                                  {new Date(item.createdAt).toLocaleString("vi-VN")}
-                                </span>
-                              </div>
-                              <p className="mt-1 text-[11px] text-slate-400">
-                                {item.summary}
-                              </p>
-                              <p className="mt-1 text-[10px] text-cyan-300">
-                                Người thực hiện: {item.actorId?.fullName || item.actorId?.email || "Hệ thống"}
-                              </p>
-                              {item.changeDetails?.length > 0 ? (
-                                <ul className="mt-2 space-y-1 text-[10px] text-slate-400">
-                                  {item.changeDetails.map((detail: any, idx: number) => (
-                                    <li key={`${item._id}-${idx}`}>
-                                      • {detail.criterionName}: {detail.change?.from ?? "-"} → {detail.change?.to ?? "-"}
-                                    </li>
-                                  ))}
-                                </ul>
-                              ) : null}
-                            </div>
-                          ))}
+                              <RotateCcw size={13} />
+                              Hoàn tác
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={handleSaveSheet}
+                            disabled={isSubmittingSheet || (Boolean(selectedSheet) && !isDirty)}
+                            className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-primary px-4 py-2.5 text-xs font-black uppercase tracking-wider text-white transition-colors hover:bg-primary-hover focus:outline-hidden focus:ring-2 focus:ring-[#F27024]/30 disabled:cursor-not-allowed disabled:opacity-50"
+                          >
+                            <Save size={14} />
+                            {isSubmittingSheet
+                              ? "Đang lưu..."
+                              : selectedSheet
+                                ? "Lưu điểm đã sửa"
+                                : "Nộp điểm thay giám khảo"}
+                          </button>
                         </div>
-                      ) : (
-                        <p className="text-center py-4 text-xs text-slate-500 font-mono italic">
-                          Chưa có lịch sử chấm điểm cho đội này.
-                        </p>
                       )}
                     </div>
                   </div>
-                ) : (
-                  <p className="text-center py-4 text-xs text-slate-500 font-mono italic">
-                    Chưa kích hoạt hoặc chưa khóa Rubric cho vòng thi này. Không
-                    thể sửa điểm.
-                  </p>
                 )}
+
+                <div className="rounded-2xl border border-slate-200 bg-white p-4 space-y-3">
+                  <div className="flex items-center gap-2">
+                    <History size={16} className="text-primary" />
+                    <h5 className="text-[11px] font-extrabold uppercase tracking-[0.2em] text-slate-700">
+                      Lịch sử chấm điểm
+                    </h5>
+                  </div>
+
+                  {scoreHistory.length > 0 ? (
+                    <div className="space-y-3 max-h-64 overflow-y-auto pr-1">
+                      {scoreHistory.map((item: any) => (
+                        <div
+                          key={item._id}
+                          className="rounded-xl border border-slate-200 bg-slate-50 p-3 text-xs text-slate-600"
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="font-bold text-slate-800">
+                              {item.action === "submit_score"
+                                ? "Chấm điểm"
+                                : item.action === "regrade_score"
+                                  ? "Điều chỉnh kết quả có kiểm soát"
+                                  : item.action === "bulk_import" || item.action === "bulk_update"
+                                    ? "Nhập điểm từ file"
+                                    : "Hành động bị chặn"}
+                            </span>
+                            <span className="text-[10px] text-slate-500">
+                              {new Date(item.createdAt).toLocaleString("vi-VN")}
+                            </span>
+                          </div>
+                          <p className="mt-1 text-[11px] text-slate-500">{item.summary}</p>
+                          <p className="mt-1 text-[10px] text-primary">
+                            Người thực hiện: {item.actorId?.fullName || item.actorId?.email || "Hệ thống"}
+                          </p>
+                          {item.reason && item.action !== "blocked_regrade" ? (
+                            <p className="mt-1 text-[10px] text-slate-500">Lý do: {item.reason}</p>
+                          ) : null}
+                          {item.changeDetails?.length > 0 ? (
+                            <ul className="mt-2 space-y-1 text-[10px] text-slate-500">
+                              {item.changeDetails.map((detail: any, idx: number) => (
+                                <li key={`${item._id}-${idx}`}>
+                                  • {detail.criterionName}: {detail.change?.from ?? "-"} → {detail.change?.to ?? "-"}
+                                </li>
+                              ))}
+                            </ul>
+                          ) : null}
+                        </div>
+                      ))}
+                    </div>
+                  ) : (
+                    <p className="text-center py-4 text-xs text-slate-500 font-mono italic">
+                      Chưa có lịch sử chấm điểm cho đội này.
+                    </p>
+                  )}
+                </div>
               </div>
             </div>
           ) : (
